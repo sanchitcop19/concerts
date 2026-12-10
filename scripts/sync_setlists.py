@@ -11,10 +11,12 @@ For each show:
 
 Everything learnt is cached in data/setlists.json (setlists, song->track matches, playlist ids),
 so a daily run only makes API calls for new shows or shows whose setlist hasn't appeared yet.
+The cache is also distilled into data/setlist-stats.json for the dashboard ("Heard live");
+`--stats-only` regenerates that file from the cache with no API calls.
 
 Env (GitHub secrets): SETLISTFM_API_KEY, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET,
 SPOTIFY_REFRESH_TOKEN (get it once with scripts/spotify_auth.py).
-Usage:  python3 scripts/sync_setlists.py [--dry-run]     Standard library only.
+Usage:  python3 scripts/sync_setlists.py [--dry-run | --stats-only]     Standard library only.
 """
 import base64, csv, hashlib, json, os, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta
@@ -22,6 +24,7 @@ from datetime import date, datetime, timedelta
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV_PATH = os.path.join(ROOT, "data", "concerts.csv")
 STATE_PATH = os.path.join(ROOT, "data", "setlists.json")
+STATS_PATH = os.path.join(ROOT, "data", "setlist-stats.json")
 MASTER_NAME = "Concert Setlists · All Shows (oldest first)"
 MAX_SETLIST_CALLS = int(os.environ.get("SETLISTFM_MAX_CALLS", "500"))  # setlist.fm allows 1440/day
 RECHECK_FOUND_DAYS = 14    # setlists get corrected for a while after the show
@@ -124,6 +127,89 @@ def show_uris(entry, tracks):
 def digest(name, uris):
     return hashlib.sha1((name + "\n" + "\n".join(uris)).encode()).hexdigest()[:16]
 
+TOP_SONGS_LIMIT = 10
+RAREST_LIMIT = 20
+
+def build_setlist_stats(state, shows=None):
+    """Distil cached state (data/setlists.json) + load_shows() output into dashboard stats.
+
+    Pure: no I/O, no API calls, and tolerant of missing/empty/malformed state.
+    A song's "count" is the number of distinct shows it was heard at ("plays" counts
+    every occurrence, e.g. a reprise). Emitted shape:
+      shows: {show_key: {"date", "id" (URL slug, for the dashboard), "sets": [{"artist", "songs": [names]}]}}
+      songs: [{name, artist, count, plays, dates, first_heard}] sorted most-heard first
+      most_heard: top TOP_SONGS_LIMIT of songs
+      most_heard_by_artist: {artist: {"count", "songs": [names tied at that artist's max]}}
+      rarest_witness: songs heard at exactly 1 show, latest first, capped at RAREST_LIMIT
+      totals: {shows_with_setlists, distinct_songs, song_plays}
+    """
+    state = state or {}
+    dates_by_key = {}
+    for show in shows or []:
+        start = show.get("start") or show.get("date")
+        if show.get("key") and start:
+            dates_by_key[show["key"]] = start.isoformat() if hasattr(start, "isoformat") else str(start)
+    entries = []
+    for key, entry in (state.get("shows") or {}).items():
+        if isinstance(entry, dict):
+            entries.append((entry.get("date") or dates_by_key.get(key) or "", key, entry))
+    entries.sort(key=lambda x: (x[0], x[1]))  # chronological, so first-seen casing wins
+
+    per_show, agg = {}, {}
+    for date_iso, key, entry in entries:
+        sets_out = []
+        for st in entry.get("sets") or []:
+            if not isinstance(st, dict):
+                continue
+            set_artist = (st.get("artist") or "").strip()
+            names = []
+            for song in st.get("songs") or []:
+                if not isinstance(song, dict):
+                    continue
+                name = (song.get("name") or "").strip()
+                if not name:
+                    continue
+                names.append(name)
+                artist = (song.get("artist") or set_artist).strip()
+                if not artist:
+                    continue
+                rec = agg.setdefault(track_key({"artist": artist, "name": name}),
+                                      {"name": name, "artist": artist, "show_keys": set(),
+                                       "plays": 0, "dates": set()})
+                rec["show_keys"].add(key)
+                rec["plays"] += 1
+                if date_iso:
+                    rec["dates"].add(date_iso)
+            if names:
+                sets_out.append({"artist": set_artist, "songs": names})
+        if sets_out:
+            slug = key.rstrip("/").rsplit("/", 1)[-1] if isinstance(key, str) and "://" in key else None
+            per_show[key] = {"date": date_iso or None, "id": slug, "sets": sets_out}
+
+    songs = [{"name": r["name"], "artist": r["artist"], "count": len(r["show_keys"]),
+              "plays": r["plays"], "dates": sorted(r["dates"]),
+              "first_heard": sorted(r["dates"])[0] if r["dates"] else None}
+             for r in agg.values()]
+    songs.sort(key=lambda x: (-x["count"], -x["plays"], x["name"].lower(), x["artist"].lower()))
+
+    by_artist = {}
+    for song in songs:
+        by_artist.setdefault(song["artist"], []).append(song)
+    most_by_artist = {}
+    for artist in sorted(by_artist, key=str.lower):
+        best = max(s["count"] for s in by_artist[artist])
+        most_by_artist[artist] = {"count": best,
+                                  "songs": [s["name"] for s in by_artist[artist] if s["count"] == best]}
+
+    rarest = sorted((s for s in songs if s["count"] == 1),
+                    key=lambda x: (x["first_heard"] or "", x["artist"].lower(), x["name"].lower()),
+                    reverse=True)
+    return {"version": 1, "shows": per_show, "songs": songs,
+            "most_heard": songs[:TOP_SONGS_LIMIT], "most_heard_by_artist": most_by_artist,
+            "rarest_witness": rarest[:RAREST_LIMIT],
+            "totals": {"shows_with_setlists": len(per_show), "distinct_songs": len(songs),
+                       "song_plays": sum(s["plays"] for s in songs)}}
+
 
 # ---------- HTTP ----------
 def http(method, url, headers=None, body=None, form=None, tries=5):
@@ -216,6 +302,16 @@ def save_state(st):
         json.dump(st, f, indent=1, ensure_ascii=False, sort_keys=True)
         f.write("\n")
 
+def save_setlist_stats(stats, path=STATS_PATH):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=1, ensure_ascii=False, sort_keys=True)
+        f.write("\n")
+
+def write_setlist_stats(state, shows=None, path=STATS_PATH):
+    stats = build_setlist_stats(state, shows)
+    save_setlist_stats(stats, path)
+    return stats
+
 def fetch_setlists(shows, state, sfm):
     for show in shows:
         entry = state["shows"].get(show["key"])
@@ -286,6 +382,13 @@ def build_playlists(shows, state, sp):
 
 def main():
     dry = "--dry-run" in sys.argv
+    if "--stats-only" in sys.argv:  # regenerate the dashboard stats from cache; no API calls
+        try:
+            shows = load_shows()
+        except FileNotFoundError:
+            shows = []
+        write_setlist_stats(load_state(), shows)
+        return 0
     need = ["SETLISTFM_API_KEY", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN"]
     missing = [n for n in need if not os.environ.get(n)]
     if missing:
@@ -303,6 +406,7 @@ def main():
     finally:
         if not dry:
             save_state(state)  # keep partial progress even if a later step fails
+            write_setlist_stats(state, shows)
     return 0
 
 if __name__ == "__main__":
