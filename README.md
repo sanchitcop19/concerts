@@ -74,6 +74,27 @@ python3 -m http.server
 # open http://localhost:8000
 ```
 
+## MCP server (ask your AI about these concerts)
+`mcp/server.py` is a small [MCP](https://modelcontextprotocol.io) server (stdio, Python standard library only — nothing to install, no API keys) that lets an MCP client such as Claude Code, Cursor or Claude Desktop query the same `data/concerts.csv` the dashboard uses.
+
+Tools: `search_concerts` (by artist, venue, city, year, status or free text), `concert_stats` (shows per year, most-seen artists/venues/cities), `upcoming_concerts`, and `get_setlist` (the setlist for one show, when `data/setlists.json` exists). Resources: `concerts://stats`, `concerts://recent`, `concerts://upcoming`.
+
+This repo ships a ready-made `.mcp.json` for Claude Code, so opening the repo in Claude Code picks the server up automatically. For other clients, register:
+
+```json
+{
+  "mcpServers": {
+    "concerts": { "command": "python3", "args": ["mcp/server.py"] }
+  }
+}
+```
+
+Run it by hand to check it answers (it speaks JSON-RPC on stdin/stdout, so just Ctrl-C out):
+```sh
+python3 mcp/server.py
+```
+Set `CONCERTS_CSV` to read a different file; otherwise `data/concerts.csv` is used, falling back to `data/sample.csv`.
+
 ## Setlists → Spotify
 `.github/workflows/sync-setlists.yml` runs daily. For every past show it pulls the setlist from [setlist.fm](https://www.setlist.fm), matches each song on Spotify, and keeps a private playlist named `YYYY-MM-DD · Artist @ Venue`. In Spotify, go to **Your Library → Playlists → Sort: Alphabetical** and they're listed oldest first. There's also **Concert Setlists · All Shows (oldest first)**, which plays every setlist in order. Results are cached in `data/setlists.json`. The first run spreads over a few days because of API limits.
 
