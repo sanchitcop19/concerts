@@ -120,6 +120,15 @@ def needs_check(entry, show_start, today=TODAY):
 def track_key(song):
     return f"{norm(song['artist'])}|{norm(song['name'])}"
 
+def _iso_date(value):
+    """Strict ISO date string -> date, else None (non-strings included)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
 def show_uris(entry, tracks):
     return [tracks[track_key(s)] for st in entry.get("sets", []) for s in st.get("songs", [])
             if tracks.get(track_key(s))]
@@ -139,8 +148,13 @@ def build_setlist_stats(state, shows=None):
     A song's "count" is the number of distinct shows it was heard at ("plays" counts
     every occurrence, e.g. a reprise); there is deliberately no duplicate "show_count".
     Pseudo-entries ("@Tape"/"@Info"-style names, or a truthy "tape" flag) are not songs
-    and are excluded from every count. Additive fields only — all pre-existing keys keep
-    their names and meanings, and "version" stays 1. Emitted shape:
+    and are excluded from every count. Entry dates are validated once at this boundary
+    with _iso_date (the `shows` fallback date is normalised the same way): an invalid
+    or absent date becomes undated ("" internally, null in output), so dates,
+    first_heard/last_heard, debut and last are derived only from valid ISO dates.
+    Entries sort chronologically for dated entries, undated first. Additive fields
+    only — all pre-existing keys keep their names and meanings, and "version" stays 1.
+    Emitted shape:
       shows: {show_key: {"date", "id" (URL slug, for the dashboard),
                          "sets": [{"artist", "songs": [names]}], "debuts": [names first heard here, as played]}}
       songs: [{name, artist, count, plays, dates, first_heard, last_heard, max_gap_days,
@@ -160,9 +174,14 @@ def build_setlist_stats(state, shows=None):
       droughts: songs heard at >= 2 distinct shows with a dated last occurrence, longest
              drought first (then song name, then artist), capped at DROUGHTS_LIMIT; each
              entry is {song, artist, last_heard, days_since, count}. "days_since" is
-             measured to the dataset anchor: the maximum show date present in the input
-             (dated state entries, resolved via `shows` when an entry has no date, plus
-             dated shows in `shows` itself) — never the wall clock, so regenerating
+             measured to the dataset anchor: the maximum of (a) the dates of shows
+             actually counted in the output (per-show entries with at least one
+             counted song; an entry's date is its validated state date, or its
+             `shows` fallback when it has no valid date) and (b) `shows`-argument
+             dates only for keys NOT present in state — so a ghost show present
+             only in `shows` can anchor, while pseudo-only/empty-sets state
+             entries and a `shows` date conflicting with a present state key
+             cannot skew the anchor. Never the wall clock, so regenerating
              `--stats-only` from the same cache is deterministic. Songs with no dated
              occurrence are excluded (a drought cannot be computed honestly for them).
       longest_gaps: songs with >= 2 distinct hearing dates, largest gap between
@@ -180,29 +199,43 @@ def build_setlist_stats(state, shows=None):
       totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers,
                songs_heard_twice_plus}
     """
-    state = state or {}
-    dates_by_key = {}
-    for show in shows or []:
-        start = show.get("start") or show.get("date")
-        if show.get("key") and start:
-            dates_by_key[show["key"]] = start.isoformat() if hasattr(start, "isoformat") else str(start)
-    entries = []
-    for key, entry in (state.get("shows") or {}).items():
-        if isinstance(entry, dict):
-            entries.append((entry.get("date") or dates_by_key.get(key) or "", key, entry))
-    entries.sort(key=lambda x: (x[0], x[1]))  # chronological, so first-seen casing wins
+    if not isinstance(state, dict):
+        state = {}
+    state_shows = state.get("shows")
+    if not isinstance(state_shows, dict):
+        state_shows = {}
+    # Keys present in state (even malformed entries) block a `shows` date from
+    # anchoring as a ghost below; see the drought-anchor computation.
+    state_present_keys = {k for k in state_shows if isinstance(k, str)}
 
-    # Drought anchor: the maximum show date present in the input — every dated state
-    # entry (already resolved through `shows` above when the entry carried no date)
-    # and every dated show in `shows` itself. Never date.today(): the anchor is a
-    # property of the dataset, so output is reproducible from the same cache.
-    def _iso_date(value):
-        if not isinstance(value, str) or not value:
-            return None
-        try:
-            return date.fromisoformat(value)
-        except ValueError:
-            return None
+    def _show_date_iso(value):
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        parsed = _iso_date(value)
+        return parsed.isoformat() if parsed is not None else None
+
+    dates_by_key = {}
+    for show in shows if isinstance(shows, (list, tuple)) else []:
+        if not isinstance(show, dict):
+            continue
+        key = show.get("key")
+        if not isinstance(key, str) or not key:
+            continue
+        for candidate in (show.get("start"), show.get("date")):
+            iso = _show_date_iso(candidate)
+            if iso is not None:
+                dates_by_key[key] = iso
+                break
+    entries = []
+    for key, entry in state_shows.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        parsed = _iso_date(entry.get("date"))  # invalid/non-string => undated (or fallback)
+        date_iso = parsed.isoformat() if parsed is not None else dates_by_key.get(key) or ""
+        entries.append((date_iso, key, entry))
+    entries.sort(key=lambda x: (x[0], x[1]))  # chronological (undated first), then key
 
     def _max_gap(dates):
         # (gap_days, from_date, to_date) for the largest gap between consecutive
@@ -220,12 +253,6 @@ def build_setlist_stats(state, shows=None):
                     best = (gap, prev[1], iso)
             prev = (d, iso)
         return best
-    anchor = max((d for d in (_iso_date(e[0]) for e in entries)
-                  if d is not None), default=None)
-    for value in dates_by_key.values():
-        d = _iso_date(value)
-        if d is not None and (anchor is None or d > anchor):
-            anchor = d
 
     per_show, agg = {}, {}
     debut_order, debut_seen = {}, {}
@@ -285,6 +312,17 @@ def build_setlist_stats(state, shows=None):
         if sets_out:
             slug = key.rstrip("/").rsplit("/", 1)[-1] if isinstance(key, str) and "://" in key else None
             per_show[key] = {"date": date_iso or None, "id": slug, "sets": sets_out, "debuts": []}
+
+    # Drought anchor: max(per-show counted dates, `shows` dates for keys NOT present
+    # in state). Counted dates are exactly the dates emitted in per_show above, so
+    # pseudo-only/empty entries (never counted) cannot anchor, and a conflicting
+    # `shows` date for a present state key is ignored in favour of the state date.
+    # A ghost key present only in `shows` still anchors (documented behaviour).
+    # Never date.today(): the anchor is a property of the dataset.
+    anchor_candidates = [p["date"] for p in per_show.values() if p["date"]]
+    anchor_candidates += [iso for k, iso in dates_by_key.items() if k not in state_present_keys]
+    anchor = max((_iso_date(iso) for iso in anchor_candidates if _iso_date(iso) is not None),
+                 default=None)
 
     def debut_of(r):
         if r["first_dated_key"] is not None:

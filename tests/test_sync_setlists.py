@@ -291,6 +291,71 @@ class Helpers(unittest.TestCase):
         self.assertEqual(plain["totals"]["songs_heard_twice_plus"], 1)
         self.assertIsNone(plain["songs"][0]["last_heard"])
 
+    def test_build_stats_invalid_dates_are_undated_everywhere(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "good-late": {"date": "2020-01-11", **show("Song")},
+            "bad-late": {"date": "zzz", **show("Song")},
+            "good-early": {"date": "2020-01-01", **show("Song")},
+            "bad-only": {"date": "not-a-date", **show("BadOnly")},
+            "int-date": {"date": 20200101, **show("BadOnly")},
+            "fallback": {"date": "zzz", **show("FallbackSong")},
+        }}
+        stats = s.build_setlist_stats(state, [{"key": "fallback", "start": date(2020, 1, 5)}])
+        by_name = {x["name"]: x for x in stats["songs"]}
+        song = by_name["Song"]
+        # Only valid dates feed dates/first/last/debut/last/droughts/gaps, consistently.
+        self.assertEqual(song["dates"], ["2020-01-01", "2020-01-11"])
+        self.assertEqual((song["first_heard"], song["last_heard"]), ("2020-01-01", "2020-01-11"))
+        self.assertEqual(song["debut_show"], {"key": "good-early", "date": "2020-01-01"})
+        self.assertEqual(song["last_show"], {"key": "good-late", "date": "2020-01-11"})
+        self.assertEqual(song["max_gap_days"], 10)
+        self.assertEqual((song["count"], song["plays"]), (3, 3))  # undated show still counted as heard
+        bad = by_name["BadOnly"]
+        self.assertEqual(bad["dates"], [])
+        self.assertIsNone(bad["first_heard"])
+        self.assertIsNone(bad["last_heard"])
+        self.assertIsNone(bad["max_gap_days"])
+        self.assertEqual(bad["debut_show"], {"key": "bad-only", "date": None})
+        self.assertEqual(bad["last_show"], {"key": "int-date", "date": None})
+        self.assertIsNone(stats["shows"]["bad-late"]["date"])
+        self.assertIsNone(stats["shows"]["bad-only"]["date"])
+        # An invalid state date falls back to a valid `shows` date for the same key.
+        self.assertEqual(stats["shows"]["fallback"]["date"], "2020-01-05")
+        self.assertEqual(by_name["FallbackSong"]["dates"], ["2020-01-05"])
+        self.assertEqual(stats["droughts"], [{"song": "Song", "artist": "A",
+                                              "last_heard": "2020-01-11", "days_since": 0, "count": 3}])
+        self.assertEqual(stats["longest_gaps"], [{"song": "Song", "artist": "A", "gap_days": 10,
+                                                  "from_date": "2020-01-01", "to_date": "2020-01-11",
+                                                  "count": 3}])
+
+    def test_droughts_anchor_from_counted_dates_only(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        base = {"shows": {
+            "k1": {"date": "2020-01-01", **show("OldTwice")},
+            "k2": {"date": "2020-01-02", **show("OldTwice")},
+        }}
+        # Pseudo-only latest entry (even with a `shows` date) does not anchor.
+        pseudo = {"shows": dict(base["shows"], **{"pseudo": {
+            "sets": [{"artist": "A", "songs": [{"name": "@Tape", "artist": "A"}]}]}})}
+        stats = s.build_setlist_stats(pseudo, [{"key": "pseudo", "start": date(2025, 1, 1)}])
+        self.assertEqual(stats["droughts"][0]["days_since"], 0)  # anchor = counted 2020-01-02
+        # Empty-sets latest entry does not anchor.
+        empty = {"shows": dict(base["shows"], **{"empty": {"date": "2025-01-01", "sets": []}})}
+        self.assertEqual(s.build_setlist_stats(empty)["droughts"][0]["days_since"], 0)
+        empty2 = {"shows": dict(base["shows"], **{"empty2": {
+            "date": "2025-01-01", "sets": [{"artist": "A", "songs": []}]}})}
+        self.assertEqual(s.build_setlist_stats(empty2)["droughts"][0]["days_since"], 0)
+        # Conflicting same-key `shows` date: anchor comes from the state date, not `shows`.
+        conflict = s.build_setlist_stats(base, [{"key": "k1", "start": date(2025, 1, 1)}])
+        self.assertEqual(conflict["droughts"][0]["days_since"], 0)
+        # ...while a ghost show present only in `shows` still anchors.
+        ghost = s.build_setlist_stats(base, [{"key": "k1", "start": date(2025, 1, 1)},
+                                              {"key": "ghost", "start": date(2024, 1, 1)}])
+        self.assertEqual(ghost["droughts"][0]["days_since"], 1460)  # 2020-01-02 -> ghost 2024-01-01
+
     def test_longest_gaps_selects_max_consecutive_gap_not_first_or_last(self):
         def show(*names):
             return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
