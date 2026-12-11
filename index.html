@@ -227,6 +227,21 @@ a.date:hover .d{color:var(--accent-ink)}
 .rank .ct{font-weight:700;font-size:14px;color:var(--ink)}
 .rank .ct small{font-weight:500;color:var(--ink-3)}
 .empty{color:var(--ink-3);font-size:14px;padding:8px 0}
+/* Heard live (setlist stats) */
+.heard-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.heard-grid h3{margin:0 0 8px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);font-weight:600}
+.heard-live .rank li{cursor:default}
+.heard-live .rank li:hover{background:none}
+.rank .nm .song-artist{display:block;font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:860px){.heard-grid{grid-template-columns:minmax(0,1fr)}}
+/* Per-show setlist, expanded in the show list */
+.setlist-btn{border:1px solid var(--line);background:var(--surface-2);color:var(--ink-2);border-radius:999px;padding:5px 11px;font:600 12px Inter,sans-serif;cursor:pointer;white-space:nowrap}
+.setlist-btn:hover{border-color:var(--accent);color:var(--ink)}
+.show .setlist-box{grid-column:1/-1}
+.setlist{border-top:1px solid var(--line);padding-top:10px;margin-top:2px}
+.setlist ol{margin:0 0 8px;padding-left:22px}
+.setlist li{font-size:14px}
+.setlist .set-artist{font-weight:700;font-size:13px;margin:6px 0 4px}
 
 /* Show list */
 .list-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-top:40px}
@@ -299,6 +314,15 @@ footer{color:var(--ink-3);font-size:12px;margin-top:40px}
   </section>
 
   <section class="facts" id="facts"></section>
+
+  <section class="card heard-live" id="heardLive" hidden>
+    <h2>Heard live</h2>
+    <p class="hint" id="heardLiveHint">Songs actually played at your shows, via setlist.fm.</p>
+    <div class="heard-grid">
+      <div><h3>Most heard</h3><ol class="rank" id="heardTop"></ol></div>
+      <div><h3>Rarest witness</h3><ol class="rank" id="heardRare"></ol></div>
+    </div>
+  </section>
 
   <section class="grid g-2" id="heatDow">
     <div class="card" id="heatCard">
@@ -417,6 +441,7 @@ function normalize(rows,cols){
 const count=(arr,f)=>{const m=new Map();for(const x of arr)for(const k of [].concat(f(x)))if(k)m.set(k,(m.get(k)||0)+1);return m};
 const topN=(m,n)=>[...m].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,n);
 const fmtDate=d=>!d?"—":`${MONTHS[d.m]} ${d.d}, ${d.y}`;
+const fmtKey=k=>{const d=k?parseDate(k):null;return d?fmtDate(d):""};
 const DAY=864e5;
 
 // Tooltip: any element with data-tip shows it on hover / focus.
@@ -429,6 +454,8 @@ document.addEventListener("scroll",()=>tip.classList.remove("on"),{passive:true}
 let ALL=[], YEAR="", Q="", SHOWN=40;
 // Start/doors times, looked up on Ticketmaster before each show (and kept after): {id:{start:"20:00",doors:"19:00"}}
 let TIMES={};
+// data/setlist-stats.json ("Heard live"), published by the setlist sync; null until/unless it exists.
+let SETLISTS=null;
 const clock=t=>{const [h,m]=t.split(":").map(Number);return `${h%12||12}${m?":"+String(m).padStart(2,"0"):""} ${h<12?"AM":"PM"}`};
 const timeLabel=(c,both)=>{const t=TIMES[c.id]||{};return t.doors?`Doors ${clock(t.doors)}${both&&t.start&&t.start!==t.doors?` · Show ${clock(t.start)}`:""}`:t.start?`Starts ${clock(t.start)}`:""};
 // Ticketmaster event page for a show, when the lookup found one.
@@ -667,6 +694,7 @@ function renderDash(){
   renderYearCols($("yearCols"),went.filter(inQuery),yearsAll,true);
 
   renderFacts(list,dated);
+  renderHeardLive();
   renderHeat(went.filter(inQuery),yearsAll);
   renderDow(dated);
   rank($("topArtists"),artists,"artist");
@@ -720,6 +748,25 @@ function renderFacts(list,dated){
     if(big&&big.bands.length>2) facts.push(["Biggest lineup",`${big.bands.length} acts`,`${esc(big.title||big.bands[0])} · ${fmtDate(big.date)}`]);
   }
   $("facts").innerHTML=facts.map(([k,v,s])=>`<div class="fact"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+}
+
+// "Heard live": most-heard songs and one-show-only rarest witnesses, from setlist.fm setlists.
+// Stats are all-time, so the card hides itself while a year/search filter is active (and whenever
+// data/setlist-stats.json is absent, e.g. sample-data mode before the first setlist sync).
+function renderHeardLive(){
+  const songs=Array.isArray(SETLISTS?.songs)?SETLISTS.songs:[];
+  const top=Array.isArray(SETLISTS?.most_heard)&&SETLISTS.most_heard.length?SETLISTS.most_heard:songs.slice(0,10);
+  const rare=Array.isArray(SETLISTS?.rarest_witness)?SETLISTS.rarest_witness:songs.filter(s=>s.count===1);
+  $("heardLive").hidden=!songs.length||!!YEAR||!!Q;
+  if($("heardLive").hidden) return;
+  const t=SETLISTS.totals||{};
+  $("heardLiveHint").textContent=`${t.distinct_songs??songs.length} distinct songs heard across ${t.shows_with_setlists??"—"} shows with a setlist, via setlist.fm.`;
+  const row=(s,i,max,when)=>{
+    const d=fmtKey(s.first_heard);
+    return `<li><span class="i">${i+1}</span><span class="nm"><b>${esc(s.name)}</b><span class="song-artist">${esc(s.artist)}${d?` · ${when}${esc(d)}`:""}</span>${max?`<span class="mini"><i style="width:${s.count/max*100}%"></i></span>`:""}</span><span class="ct num">${s.count}<small>×</small></span></li>`;
+  };
+  $("heardTop").innerHTML=top.length?top.map((s,i)=>row(s,i,top[0].count,"first ")).join(""):'<li class="empty">Nothing here yet.</li>';
+  $("heardRare").innerHTML=rare.length?rare.map((s,i)=>row(s,i,0,"")).join(""):'<li class="empty">Nothing here yet.</li>';
 }
 
 function renderHeat(rows,yearsAll){
@@ -786,6 +833,22 @@ function renderDonut(el,map,total,kind){
   el.querySelectorAll("[data-other]").forEach(n=>{n.onclick=toggle;n.onkeydown=e=>{if(e.key==="Enter")toggle()}});
 }
 
+// The setlist.fm setlist for this show, from data/setlist-stats.json. Shows are keyed there by
+// their Concert Archives URL (or the sync script's "date|bands|venue" fallback); the dashboard
+// matches on URL, then that fallback, then the URL slug it uses as the show's id.
+function setlistForShow(c){
+  const shows=SETLISTS&&typeof SETLISTS==="object"?SETLISTS.shows:null;
+  if(!shows||!c) return null;
+  if(c.url&&shows[c.url]) return shows[c.url];
+  if(c.date){const k=`${c.date.key}|${c.bands.join(" / ")}|${c.venue}`;if(shows[k])return shows[k]}
+  return Object.values(shows).find(e=>e&&e.id&&e.id===c.id)||null;
+}
+function setlistHTML(c){
+  const sets=(setlistForShow(c)?.sets||[]).filter(s=>s&&Array.isArray(s.songs)&&s.songs.length);
+  if(!sets.length) return "";
+  return `<div class="setlist">${sets.map(s=>`${sets.length>1&&s.artist?`<div class="set-artist">${esc(s.artist)}</div>`:""}<ol>${s.songs.map(n=>`<li>${esc(n)}</li>`).join("")}</ol>`).join("")}</div>`;
+}
+
 function renderList(rows,attendedCount,title){
   rows=[...rows].sort((a,b)=>(b.date?.t||0)-(a.date?.t||0));
   $("listTitle").textContent=title;
@@ -800,10 +863,14 @@ function renderList(rows,attendedCount,title){
     const tm=eventUrl(c)?`<a class="ext" href="${esc(eventUrl(c))}" target="_blank" rel="noopener" aria-label="Open on Ticketmaster" title="Open on Ticketmaster">${TICKET_SVG}</a>`:"";
     const tour=c.title&&!c.bands.includes(c.title)?`<div class="tour">${esc(c.title)}</div>`:"";
     const up=c.status==="upcoming";
-    h+=`<div class="show${up?" up":attended(c)?"":" off"}"><a class="date" href="${hrefFor("show",c.id)}" aria-label="Open this concert"><div class="d num">${c.date?c.date.d:"?"}</div><div class="w">${c.date?DOWS[c.date.dow]:""}</div></a><div>${tour}<div class="acts">${c.bands.map(b=>link("artist",b)).join('<span class="sep">/</span>')}</div><div class="where">${[c.venue&&link("venue",c.venue),c.place&&link("city",c.place),timeLabel(c)&&`<span class="when">${timeLabel(c)}</span>`].filter(Boolean).join(" · ")}</div></div><div class="badge-wrap">${attended(c)?"":`<span class="badge${up?" up":""}">${up&&c.date&&c.date.key===TODAY?"Tonight":esc(c.status)}</span>`}${tm}${ext}</div></div>`;
+    const sl=attended(c)?setlistHTML(c):"";
+    h+=`<div class="show${up?" up":attended(c)?"":" off"}"><a class="date" href="${hrefFor("show",c.id)}" aria-label="Open this concert"><div class="d num">${c.date?c.date.d:"?"}</div><div class="w">${c.date?DOWS[c.date.dow]:""}</div></a><div>${tour}<div class="acts">${c.bands.map(b=>link("artist",b)).join('<span class="sep">/</span>')}</div><div class="where">${[c.venue&&link("venue",c.venue),c.place&&link("city",c.place),timeLabel(c)&&`<span class="when">${timeLabel(c)}</span>`].filter(Boolean).join(" · ")}</div></div><div class="badge-wrap">${attended(c)?"":`<span class="badge${up?" up":""}">${up&&c.date&&c.date.key===TODAY?"Tonight":esc(c.status)}</span>`}${tm}${ext}${sl?`<button type="button" class="setlist-btn" aria-expanded="false">Setlist</button>`:""}</div>${sl?`<div class="setlist-box" hidden>${sl}</div>`:""}</div>`;
   }
   if(cur)h+="</div>";
   $("list").innerHTML=h||'<div class="empty">No shows match.</div>';
+  $("list").querySelectorAll(".setlist-btn").forEach(b=>{b.onclick=()=>{
+    const box=b.closest(".show").querySelector(".setlist-box"),open=box.hidden;
+    box.hidden=!open;b.setAttribute("aria-expanded",open);b.textContent=open?"Hide setlist":"Setlist"}});
   const more=$("more");
   more.hidden=rows.length<=SHOWN;
   more.textContent=`Show more (${rows.length-SHOWN} left)`;
@@ -825,6 +892,7 @@ async function load(){
   // Stable id per show for #/show/<id>: the Concert Archives slug, else its row number.
   ALL.forEach((c,i)=>{c.id=(c.url.split("/").filter(Boolean).pop()||"")||`row-${i}`});
   try{const r=await fetch("data/times.json",{cache:"no-store"});if(r.ok)TIMES=await r.json()}catch(e){}
+  try{const r=await fetch("data/setlist-stats.json",{cache:"no-store"});if(r.ok)SETLISTS=await r.json()}catch(e){}
   if(src.endsWith("sample.csv")) $("banner").innerHTML='<div class="banner">Showing <b>sample data</b>. Add your Concert Archives export as <code>data/concerts.csv</code>.</div>';
   const missing=["date","bands","venue"].filter(k=>!cols[k]);
   $("foot").innerHTML=`Data: ${esc(src)} · columns: ${Object.entries(cols).filter(([,v])=>v).map(([k,v])=>`${k} → “${esc(v)}”`).join(", ")}${missing.length?` · <b>missing: ${missing.join(", ")}</b>`:""}`;
