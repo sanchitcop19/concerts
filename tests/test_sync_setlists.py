@@ -646,9 +646,10 @@ class Helpers(unittest.TestCase):
         self.assertEqual(s.stats_key("The Artist", "Song"), s.stats_key("Artist", "Song"))
         self.assertEqual(s.stats_key("A&B", "Song"), s.stats_key("A & B", "Song"))
         self.assertEqual(s.stats_key("Artist", "A&B"), s.stats_key("Artist", "A & B"))
-        # Distinguishing parentheticals are preserved: Part/Pt and Acoustic/Live differ.
+        # Distinguishing parentheticals are preserved: Part 1/Part 2 and Acoustic/Live differ,
+        # but a standalone Pt. token converges with Part (see the dedicated test below).
         self.assertNotEqual(s.stats_key("Artist", "Song (Part 1)"), s.stats_key("Artist", "Song (Part 2)"))
-        self.assertNotEqual(s.stats_key("Artist", "Song (Part 2)"), s.stats_key("Artist", "Song (Pt. 2)"))
+        self.assertEqual(s.stats_key("Artist", "Song (Part 2)"), s.stats_key("Artist", "Song (Pt. 2)"))
         self.assertNotEqual(s.stats_key("Artist", "Song (Acoustic)"), s.stats_key("Artist", "Song (Live)"))
         self.assertNotEqual(s.stats_key("Artist", "Song (Acoustic)"), bare)
         # The ligature mapping achieves Æ/AE convergence (NFKD alone does not).
@@ -657,6 +658,35 @@ class Helpers(unittest.TestCase):
         # track_key/norm (Spotify matching) is deliberately unchanged by all of this.
         self.assertNotEqual(s.track_key({"artist": "A&B", "name": "X"}),
                             s.track_key({"artist": "A & B", "name": "X"}))
+
+    def test_stats_key_feat_prefix_dash_suffix_pt_and_ligatures(self):
+        # Bare-feat guard: a leading "Featuring" is title text, not a credit, so
+        # feat-initial titles stay distinct and non-empty (no collapse to "").
+        you = s.stats_key("Artist", "Featuring You")
+        me = s.stats_key("Artist", "Featuring Me")
+        self.assertNotEqual(you, me)
+        self.assertTrue(you.split("|", 1)[1])
+        self.assertTrue(me.split("|", 1)[1])
+        self.assertEqual(s.stats_key("Artist", "feat. Guest"), "artist|feat guest")
+        # Bare-feat removal stops at a " - " dash suffix, keeping its tokens —
+        # parity with the bracketed "(Acoustic)" form.
+        dashed = s.stats_key("Artist", "Song feat. Guest - Acoustic")
+        self.assertEqual(dashed, s.stats_key("Artist", "Song (Acoustic)"))
+        self.assertIn("acoustic", dashed.split("|", 1)[1].split())
+        self.assertEqual(s.stats_key("Artist", "Song feat. Guest - Live"),
+                         s.stats_key("Artist", "Song (Live)"))
+        # Existing feat merging with a real prefix is unchanged.
+        self.assertEqual(s.stats_key("Artist", "Song feat. Guest"),
+                         s.stats_key("Artist", "Song"))
+        # Standalone pt/Pt. converges with part; pt inside a larger token is untouched.
+        self.assertEqual(s.stats_key("Artist", "Song Pt. 2"), s.stats_key("Artist", "Song Part 2"))
+        self.assertEqual(s.stats_key("Artist", "Song pt 2"), s.stats_key("Artist", "Song Part 2"))
+        self.assertEqual(s.stats_key("Artist", "Empty").split("|", 1)[1], "empty")
+        # Ligature/stroke map extensions converge with their ASCII forms.
+        for accented, ascii_form in (("Æon", "AEon"), ("Ĳssel", "IJssel"), ("ĳssel", "ijssel"),
+                                     ("Baħ", "Bah"), ("Bŧ", "Bt"), ("Siŋ", "Sin"),
+                                     ("Sıg", "Sig"), ("Ħome", "Home"), ("Ŋam", "Nam")):
+            self.assertEqual(s.stats_key("Artist", accented), s.stats_key("Artist", ascii_form), accented)
 
     def test_build_stats_identity_merges_parts_feats_and_artist_groups(self):
         def entry(*songs):

@@ -169,9 +169,16 @@ _STATS_TRANSLATE = str.maketrans({
     "Æ": "AE", "æ": "ae", "Œ": "OE", "œ": "oe", "ß": "ss", "ẞ": "SS",
     "Ø": "O", "ø": "o", "Ð": "D", "ð": "d", "Þ": "Th", "þ": "th",
     "Ł": "L", "ł": "l", "Đ": "D", "đ": "d",
+    "Ĳ": "IJ", "ĳ": "ij", "Ħ": "H", "ħ": "h", "Ŧ": "T", "ŧ": "t",
+    "Ŋ": "N", "ŋ": "n", "ı": "i",
 })
 
 def _stats_base(s):
+    """Translate-map, then NFKD ascii-fold and lower-case; non-strings -> "".
+
+    Letters with no map entry above and no NFKD decomposition to ASCII are
+    dropped by encode("ascii", "ignore") rather than transliterated.
+    """
     if not isinstance(s, str):
         return ""
     s = s.translate(_STATS_TRANSLATE)  # ligatures NFKD does not decompose (Æ -> AE)
@@ -181,16 +188,33 @@ def _stats_base(s):
 def _stats_title_norm(name):
     """Stats title identity: feat segments removed, every other token preserved.
 
-    Parenthetical/bracketed feat segments ("Song (feat. B)") and bare ones
-    ("Song feat. B", removed up to the next '(' or '[' or end of title) are
-    dropped, so they converge with the bare title. All other parenthetical,
-    bracketed and dash-suffix content is preserved as tokens — "(Part 1)" vs
-    "(Part 2)" and "(Acoustic)" vs "(Live)" are distinct songs.
+    Parenthetical/bracketed feat segments ("Song (feat. B)") are dropped, so
+    they converge with the bare title. Bare feat segments ("Song feat. B")
+    are dropped only when a non-empty alphanumeric prefix precedes them —
+    a leading "Featuring ..." is title text, not a credit, so "Featuring
+    You" and "Featuring Me" stay distinct and non-empty (and if removal
+    would empty the title entirely, the unmodified tokenised title is used
+    instead). Bare removal runs up to the next '(' or '[', a " - " dash
+    suffix, or the end of the title, so "Song feat. B - Acoustic" keeps
+    "acoustic", matching the bracketed "(Acoustic)" case. A standalone
+    "pt" token (after tokenisation, so "Pt." included) is rewritten to
+    "part" — "Pt. 2" and "Part 2" converge, while "pt" inside a larger
+    token is untouched. All other parenthetical, bracketed and dash-suffix
+    content is preserved as tokens — "(Part 1)" vs "(Part 2)" and
+    "(Acoustic)" vs "(Live)" are distinct songs.
     """
+    def tokens(text):
+        return ["part" if tok == "pt" else tok
+                for tok in re.sub(r"[^a-z0-9]+", " ", text).split()]
+
     s = _stats_base(name)
+    unmodified = " ".join(tokens(s))
     s = re.sub(r"[\(\[]\s*(?:featuring|feat\.?|ft\.?)\b[^)\]]*[\)\]]", " ", s)
-    s = re.sub(r"\b(?:featuring|feat\.?|ft\.?)\b[^\(\[]*", " ", s)
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+    # Bare feat: captured prefix must contain an alphanumeric token (group 1
+    # is kept verbatim); the dropped segment stops before a " - " suffix.
+    s = re.sub(r"([^\n]*?[a-z0-9][^\n]*?)\b(?:featuring|feat\.?|ft\.?)\b"
+               r"(?:(?!\s-\s)[^\(\[])*", r"\1", s)
+    return " ".join(tokens(s)) or unmodified
 
 def _stats_artist_norm(artist):
     """Stats artist identity: ascii-folded tokens, & padded, leading 'the ' stripped."""
@@ -240,11 +264,15 @@ def build_setlist_stats(state, shows=None):
     ligature mapping such as Æ->AE that NFKD alone misses), "&" is padded to
     " and " before tokenising ("A&B" == "A & B"), a leading "the " is stripped
     from the artist, and feat segments are removed from titles — parenthetical/
-    bracketed ("Song (feat. B)") and bare ("Song feat. B", up to the next "(" or
-    "[" or end of title) — so those forms converge with the bare title. Every
-    other token is preserved, including other parenthetical/bracketed and
-    dash-suffix content: "(Part 1)" vs "(Part 2)" and "(Acoustic)" vs "(Live)"
-    are distinct songs ("Pt." is not rewritten to "part"). NOTE: this changes
+    bracketed ("Song (feat. B)") and bare ("Song feat. B", only with a
+    non-empty title prefix before the feat marker and up to the next "(" or
+    "[" or " - " dash suffix or end of title, so a leading "Featuring ..."
+    is kept as title text and "Song feat. B - Acoustic" keeps "acoustic") —
+    so those forms converge with the bare title. Every other token is
+    preserved, including other parenthetical/bracketed and dash-suffix
+    content: "(Part 1)" vs "(Part 2)" and "(Acoustic)" vs "(Live)" are
+    distinct songs, while a standalone "pt" token is rewritten to "part" so
+    "Pt. 2" and "Part 2" converge. NOTE: this changes
     aggregation semantics under version=1 (some variants now merge, some now
     split relative to track_key); the emitted shape is unchanged. Display
     name/artist casing prefers the first dated occurrence when one exists
