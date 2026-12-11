@@ -24,6 +24,9 @@ class Helpers(unittest.TestCase):
         other = dict(SETLIST, id="x", eventDate="13-05-2019")
         self.assertEqual(s.pick_setlist([other, SETLIST], "Russian Circles", [date(2019, 5, 12)])["id"], "abc")
         self.assertIsNone(s.pick_setlist([other], "Russian Circles", [date(2019, 5, 12)]))
+        # Non-list results (None included) yield None instead of raising TypeError.
+        for results in (None, {}, "nope", 123):
+            self.assertIsNone(s.pick_setlist(results, "Russian Circles", [date(2019, 5, 12)]), results)
 
     def test_playlist_names_sort_chronologically(self):
         a = {"start": date(2019, 5, 12), "bands": ["B"], "venue": "V", "name": ""}

@@ -123,7 +123,12 @@ def songs_from_setlist(sl):
     return out
 
 def pick_setlist(results, band, dates):
-    """Best setlist.fm result for this band on one of these dates (prefers exact name, most songs)."""
+    """Best setlist.fm result for this band on one of these dates (prefers exact name, most songs).
+
+    A non-list `results` (None included) yields None.
+    """
+    if not isinstance(results, list):
+        return None
     want = {d.strftime("%d-%m-%Y") for d in dates}
     cands = [s for s in results if isinstance(s, dict) and s.get("eventDate") in want]
     exact = [s for s in cands if norm(_artist_name(s.get("artist"))) == norm(band)]
@@ -272,8 +277,10 @@ def build_setlist_stats(state, shows=None):
     date/datetime objects are accepted via .date()): an invalid or absent
     date becomes undated ("" internally, null in output), so dates,
     first_heard/last_heard, debut and last are derived only from valid dates.
-    Entries sort chronologically for dated entries, undated first. Additive fields
-    only — all pre-existing keys keep their names and meanings, and "version" stays 1.
+    Entries sort chronologically for dated entries, undated first. The emitted
+    shape and "version" are unchanged (version stays 1 and pre-existing keys
+    keep their names), but aggregation semantics changed in the ways the NOTE
+    below enumerates.
     Aggregation identity is stats-specific (stats_key; track_key/norm and hence
     Spotify matching are unchanged): names/artists are ascii-folded (NFKD, plus
     ligature mapping such as Æ->AE that NFKD alone misses), "&" is padded to
