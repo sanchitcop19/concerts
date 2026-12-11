@@ -1,0 +1,33 @@
+{
+  "generatedFrom": "data/concerts.csv",
+  "shows": [
+    {
+      "artists": [
+        "The Pineapple Thief"
+      ],
+      "city": "Seattle",
+      "country": "United States",
+      "date": "2026-12-11",
+      "endDate": null,
+      "id": "https://www.concertarchives.org/sanchitcop19/concerts/the-pineapple-thief-a1cc3c1d-4dc1-4c1a-8db9-7f65a0b401d1",
+      "state": "Washington",
+      "title": "",
+      "url": "https://www.concertarchives.org/sanchitcop19/concerts/the-pineapple-thief-a1cc3c1d-4dc1-4c1a-8db9-7f65a0b401d1",
+      "venue": "Neptune Theatre"
+    },
+    {
+      "artists": [
+        "Angine de Poitrine"
+      ],
+      "city": "Seattle",
+      "country": "United States",
+      "date": "2026-12-13",
+      "endDate": null,
+      "id": "https://www.concertarchives.org/sanchitcop19/concerts/angine-de-poitrine-a7aa260d-1be7-4d39-8006-281209468dab",
+      "state": "Washington",
+      "title": "",
+      "url": "https://www.concertarchives.org/sanchitcop19/concerts/angine-de-poitrine-a7aa260d-1be7-4d39-8006-281209468dab",
+      "venue": "Paramount Theatre"
+    }
+  ]
+}
