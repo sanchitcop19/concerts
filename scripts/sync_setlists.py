@@ -155,8 +155,21 @@ def track_key(song):
     return f"{norm(song['artist'])}|{norm(song['name'])}"
 
 def _iso_date(value):
-    """Strict ISO date string -> date, else None (non-strings included)."""
-    if not isinstance(value, str) or not value:
+    """Single stats date coercion -> date, else None.
+
+    Accepts date/datetime objects (a datetime becomes its .date()) and
+    strings: surrounding whitespace is stripped and a datetime string is
+    truncated at "T" to its date part before the strict ISO parse. Any
+    other type, or an unparseable string, is None (undated).
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    value = value.strip().partition("T")[0]
+    if not value:
         return None
     try:
         return date.fromisoformat(value)
@@ -253,10 +266,12 @@ def build_setlist_stats(state, shows=None):
     whose name is not a string, whose artist is present but not a string, or which
     has no usable artist anywhere (song artist missing/whitespace-only falls back
     to the stripped set artist) is skipped entirely — from per-show sets and from
-    every aggregate alike. Entry dates are validated once at this boundary
-    with _iso_date (the `shows` fallback date is normalised the same way): an invalid
-    or absent date becomes undated ("" internally, null in output), so dates,
-    first_heard/last_heard, debut and last are derived only from valid ISO dates.
+    every aggregate alike. Entry dates and the `shows` fallback date are both
+    coerced by the single _iso_date helper at this boundary (strings are
+    stripped, datetime strings are truncated at "T" to the date part, and
+    date/datetime objects are accepted via .date()): an invalid or absent
+    date becomes undated ("" internally, null in output), so dates,
+    first_heard/last_heard, debut and last are derived only from valid dates.
     Entries sort chronologically for dated entries, undated first. Additive fields
     only — all pre-existing keys keep their names and meanings, and "version" stays 1.
     Aggregation identity is stats-specific (stats_key; track_key/norm and hence
@@ -337,14 +352,6 @@ def build_setlist_stats(state, shows=None):
     # anchoring as a ghost below; see the drought-anchor computation.
     state_present_keys = {k for k in state_shows if isinstance(k, str)}
 
-    def _show_date_iso(value):
-        if isinstance(value, datetime):
-            return value.date().isoformat()
-        if isinstance(value, date):
-            return value.isoformat()
-        parsed = _iso_date(value)
-        return parsed.isoformat() if parsed is not None else None
-
     dates_by_key = {}
     for show in shows if isinstance(shows, (list, tuple)) else []:
         if not isinstance(show, dict):
@@ -353,15 +360,15 @@ def build_setlist_stats(state, shows=None):
         if not isinstance(key, str) or not key:
             continue
         for candidate in (show.get("start"), show.get("date")):
-            iso = _show_date_iso(candidate)
-            if iso is not None:
-                dates_by_key[key] = iso
+            parsed = _iso_date(candidate)  # single coercion, same as entry dates below
+            if parsed is not None:
+                dates_by_key[key] = parsed.isoformat()
                 break
     entries = []
     for key, entry in state_shows.items():
         if not isinstance(key, str) or not isinstance(entry, dict):
             continue
-        parsed = _iso_date(entry.get("date"))  # invalid/non-string => undated (or fallback)
+        parsed = _iso_date(entry.get("date"))  # invalid => undated (or shows fallback)
         date_iso = parsed.isoformat() if parsed is not None else dates_by_key.get(key) or ""
         entries.append((date_iso, key, entry))
     entries.sort(key=lambda x: (x[0], x[1]))  # chronological (undated first), then key

@@ -1,5 +1,5 @@
 import json, os, sys, tempfile, unittest
-from datetime import date
+from datetime import date, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import sync_setlists as s
@@ -388,6 +388,45 @@ class Helpers(unittest.TestCase):
         self.assertEqual(stats["longest_gaps"], [{"song": "Song", "artist": "A", "gap_days": 10,
                                                   "from_date": "2020-01-01", "to_date": "2020-01-11",
                                                   "count": 3}])
+
+    def test_build_stats_single_date_coercion_entry_and_shows_parity(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "padded": {"date": " 2020-01-01 ", **show("Padded")},
+            "dt-string": {"date": "2020-01-01T12:34:56", **show("DtString")},
+            "dt-string-tz": {"date": "2020-01-01T12:34:56+00:00", **show("DtStringTz")},
+            "dt-object": {"date": datetime(2020, 1, 1, 12, 34, 56), **show("DtObject")},
+            "date-object": {"date": date(2020, 1, 1), **show("DateObject")},
+            "fallback-dt-string": show("FallbackDtString"),  # date only via `shows`
+            "fallback-dt-object": show("FallbackDtObject"),
+            "fallback-via-date-key": show("FallbackViaDateKey"),
+            "invalid-entry": {"date": "2020-13-01T12:34:56", **show("InvalidEntry")},
+            "invalid-fallback": {"date": "zzz", **show("InvalidFallback")},
+        }}
+        shows = [
+            {"key": "fallback-dt-string", "start": " 2020-01-01T12:34:56 "},
+            {"key": "fallback-dt-object", "start": datetime(2020, 1, 1, 12, 34, 56)},
+            {"key": "fallback-via-date-key", "start": "zzz", "date": datetime(2020, 1, 1, 1, 2, 3)},
+            {"key": "invalid-fallback", "start": 20200101},  # int: still undated
+        ]
+        stats = s.build_setlist_stats(state, shows)
+        # Entry dates and shows-fallback dates go through one coercion, so all
+        # of these spellings of the same instant land on the same date.
+        for key in ("padded", "dt-string", "dt-string-tz", "dt-object", "date-object",
+                    "fallback-dt-string", "fallback-dt-object", "fallback-via-date-key"):
+            self.assertEqual(stats["shows"][key]["date"], "2020-01-01", key)
+        by_name = {x["name"]: x for x in stats["songs"]}
+        for name in ("Padded", "DtString", "DtStringTz", "DtObject", "DateObject",
+                     "FallbackDtString", "FallbackDtObject", "FallbackViaDateKey"):
+            self.assertEqual(by_name[name]["dates"], ["2020-01-01"], name)
+        # Invalid stays undated everywhere, entry and fallback alike.
+        for key in ("invalid-entry", "invalid-fallback"):
+            self.assertIsNone(stats["shows"][key]["date"], key)
+        for name in ("InvalidEntry", "InvalidFallback"):
+            self.assertEqual(by_name[name]["dates"], [], name)
+            self.assertIsNone(by_name[name]["first_heard"], name)
+            self.assertIsNone(by_name[name]["last_heard"], name)
 
     def test_droughts_anchor_from_counted_dates_only(self):
         def show(*names):
