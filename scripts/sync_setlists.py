@@ -76,23 +76,57 @@ def playlist_name(show):
         name += f" @ {show['venue']}"
     return name if len(name) <= 100 else name[:99] + "…"
 
+def _artist_name(value):
+    """Artist given as {'name': str}, a plain string, or anything else -> stripped name or ''."""
+    name = value.get("name") if isinstance(value, dict) else value
+    return name.strip() if isinstance(name, str) else ""
+
 def songs_from_setlist(sl):
-    """setlist.fm setlist JSON -> [{'name','artist'}] in played order, skipping tape/intro music."""
-    out, artist = [], sl.get("artist", {}).get("name", "")
-    for st in (sl.get("sets") or {}).get("set", []) or []:
-        for song in st.get("song", []) or []:
-            name = (song.get("name") or "").strip()
-            if not name or song.get("tape") or name.startswith("@"):
+    """setlist.fm setlist JSON -> [{'name','artist'}] in played order, skipping tape/intro music.
+
+    Tolerant of malformed shapes: a non-dict setlist yields [], non-string song
+    names are skipped, only a literal `tape is True` is tape music (the string
+    "false" is not), and `cover` may be {'name': str} or a plain string. Artist
+    resolution is the setlist artist, falling back to a song artist, then a
+    per-set artist, then "" — so artist=None never crashes.
+    """
+    if not isinstance(sl, dict):
+        return []
+    out = []
+    setlist_artist = _artist_name(sl.get("artist"))
+    sets_obj = sl.get("sets")
+    set_list = sets_obj.get("set") if isinstance(sets_obj, dict) else []
+    if not isinstance(set_list, (list, tuple)):
+        set_list = []
+    for st in set_list:
+        if not isinstance(st, dict):
+            continue
+        song_list = st.get("song")
+        if not isinstance(song_list, (list, tuple)):
+            continue
+        set_artist = _artist_name(st.get("artist"))
+        for song in song_list:
+            if not isinstance(song, dict):
                 continue
-            cover = (song.get("cover") or {}).get("name")
+            raw_name = song.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.strip()
+            if not name or song.get("tape") is True or name.startswith("@"):
+                continue
+            cover_raw = song.get("cover")
+            if isinstance(cover_raw, dict):
+                cover_raw = cover_raw.get("name")
+            cover = cover_raw.strip() if isinstance(cover_raw, str) and cover_raw.strip() else None
+            artist = setlist_artist or _artist_name(song.get("artist")) or set_artist
             out.append({"name": name, "artist": artist, **({"cover": cover} if cover else {})})
     return out
 
 def pick_setlist(results, band, dates):
     """Best setlist.fm result for this band on one of these dates (prefers exact name, most songs)."""
     want = {d.strftime("%d-%m-%Y") for d in dates}
-    cands = [s for s in results if s.get("eventDate") in want]
-    exact = [s for s in cands if norm(s.get("artist", {}).get("name")) == norm(band)]
+    cands = [s for s in results if isinstance(s, dict) and s.get("eventDate") in want]
+    exact = [s for s in cands if norm(_artist_name(s.get("artist"))) == norm(band)]
     cands = exact or cands
     return max(cands, key=lambda s: len(songs_from_setlist(s)), default=None)
 
@@ -144,11 +178,18 @@ LONGEST_GAPS_LIMIT = 20
 def build_setlist_stats(state, shows=None):
     """Distil cached state (data/setlists.json) + load_shows() output into dashboard stats.
 
-    Pure: no I/O, no API calls, and tolerant of missing/empty/malformed state.
+    Pure: no I/O, no API calls, and tolerant of missing/empty/malformed state: a
+    non-dict `state` (or non-dict state["shows"]) yields empty stats, a non-list
+    `shows` is ignored and non-dict shows entries are skipped, and entries with
+    non-string keys are skipped.
     A song's "count" is the number of distinct shows it was heard at ("plays" counts
     every occurrence, e.g. a reprise); there is deliberately no duplicate "show_count".
-    Pseudo-entries ("@Tape"/"@Info"-style names, or a truthy "tape" flag) are not songs
-    and are excluded from every count. Entry dates are validated once at this boundary
+    Pseudo-entries ("@Tape"/"@Info"-style names, or `tape is True` — the string
+    "false" does not count) are not songs and are excluded from every count. A song
+    whose name is not a string, whose artist is present but not a string, or which
+    has no usable artist anywhere (song artist missing/whitespace-only falls back
+    to the stripped set artist) is skipped entirely — from per-show sets and from
+    every aggregate alike. Entry dates are validated once at this boundary
     with _iso_date (the `shows` fallback date is normalised the same way): an invalid
     or absent date becomes undated ("" internally, null in output), so dates,
     first_heard/last_heard, debut and last are derived only from valid ISO dates.
@@ -258,21 +299,36 @@ def build_setlist_stats(state, shows=None):
     debut_order, debut_seen = {}, {}
     for date_iso, key, entry in entries:
         sets_out = []
-        for st in entry.get("sets") or []:
+        raw_sets = entry.get("sets")
+        if not isinstance(raw_sets, (list, tuple)):
+            raw_sets = []
+        for st in raw_sets:
             if not isinstance(st, dict):
                 continue
-            set_artist = (st.get("artist") or "").strip()
+            raw_set_artist = st.get("artist")
+            set_artist = raw_set_artist.strip() if isinstance(raw_set_artist, str) else ""
             names = []
-            for song in st.get("songs") or []:
+            raw_songs = st.get("songs")
+            if not isinstance(raw_songs, (list, tuple)):
+                raw_songs = []
+            for song in raw_songs:
                 if not isinstance(song, dict):
                     continue
-                name = (song.get("name") or "").strip()
-                if not name or song.get("tape") or name.startswith("@"):
+                raw_name = song.get("name")
+                if not isinstance(raw_name, str):
                     continue
-                names.append(name)
-                artist = (song.get("artist") or set_artist).strip()
+                name = raw_name.strip()
+                if not name or song.get("tape") is True or name.startswith("@"):
+                    continue
+                raw_artist = song.get("artist")
+                if raw_artist is not None and not isinstance(raw_artist, str):
+                    continue  # non-string artist: skip the song entirely (never crash)
+                artist = raw_artist.strip() if isinstance(raw_artist, str) else ""
                 if not artist:
-                    continue
+                    artist = set_artist  # whitespace/missing song artist -> stripped set artist
+                if not artist:
+                    continue  # no usable artist anywhere: skip from per-show too (consistent)
+                names.append(name)
                 tk = track_key({"artist": artist, "name": name})
                 rec = agg.get(tk)
                 if rec is None:

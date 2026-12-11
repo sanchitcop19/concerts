@@ -111,13 +111,72 @@ class Helpers(unittest.TestCase):
                  "rarest_witness": [], "droughts": [], "longest_gaps": [],
                  "totals": {"shows_with_setlists": 0, "distinct_songs": 0, "song_plays": 0,
                             "distinct_covers": 0, "songs_heard_twice_plus": 0}}
-        for state in (None, {}, {"shows": {}}, {"shows": None}, {"shows": {"k": None}}):
-            self.assertEqual(s.build_setlist_stats(state), empty)
-        # A song with no artist anywhere is listed per-show but not aggregated (and never crashes).
+        for state in (None, {}, {"shows": {}}, {"shows": None}, {"shows": {"k": None}},
+                      [], {"shows": []}, "nope", 123):
+            self.assertEqual(s.build_setlist_stats(state), empty, state)
+        for shows in ([None], "x", [123, "x"], None, {"key": "k"}):
+            self.assertEqual(s.build_setlist_stats({}, shows), empty, shows)
+        self.assertEqual(s.build_setlist_stats({"shows": {123: {"sets": [
+            {"artist": "A", "songs": [{"name": "One", "artist": "A"}]}]}}}), empty)  # non-string key skipped
+        # No artist anywhere: skipped consistently from per-show AND aggregates
+        # (changed from the older per-show-only listing; never crashes).
         stats = s.build_setlist_stats({"shows": {"j": {"sets": [{"songs": [{"name": "Ok"}]}]}}})
-        self.assertEqual(stats["shows"]["j"]["sets"][0]["songs"], ["Ok"])
-        self.assertEqual(stats["shows"]["j"]["debuts"], [])  # no artist anywhere: not aggregated, not a debut
+        self.assertEqual(stats["shows"], {})
         self.assertEqual(stats["songs"], [])
+        self.assertEqual(stats["totals"]["song_plays"], 0)
+
+    def test_build_stats_type_guards_name_artist_and_tape(self):
+        state = {"shows": {"k": {"date": "2020-01-01", "sets": [
+            {"artist": "  Set Artist  ", "songs": [
+                {"name": 123, "artist": "Set Artist"},                     # non-string name: skipped
+                {"name": "BadArtist", "artist": 123},                      # non-string artist: skipped entirely
+                {"name": "Fallback", "artist": "   "},                     # whitespace artist -> set artist
+                {"name": "TapeFalse", "artist": "Set Artist", "tape": "false"},  # string "false" is not tape
+                {"name": "TapeTrue", "artist": "Set Artist", "tape": True},      # literal True excluded
+                {"name": "Normal", "artist": "Set Artist"},
+            ]},
+            {"artist": "   ", "songs": [
+                {"name": "NoArtistAnywhere", "artist": "  "},              # skipped consistently
+            ]},
+            {"artist": 123, "songs": [
+                {"name": "OwnArtist", "artist": "Solo Artist"},            # non-string set artist ignored here
+                {"name": "NoUsableArtist"},                                # no song artist, set artist unusable
+            ]},
+        ]}}}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual(stats["shows"]["k"]["sets"][0]["songs"], ["Fallback", "TapeFalse", "Normal"])
+        self.assertEqual(stats["shows"]["k"]["sets"][0]["artist"], "Set Artist")  # stripped set artist
+        self.assertEqual(stats["shows"]["k"]["sets"][1]["songs"], ["OwnArtist"])
+        self.assertEqual(len(stats["shows"]["k"]["sets"]), 2)  # whitespace-artist set contributed nothing
+        by_name = {x["name"]: x for x in stats["songs"]}
+        self.assertEqual(sorted(by_name), ["Fallback", "Normal", "OwnArtist", "TapeFalse"])
+        self.assertEqual(by_name["Fallback"]["artist"], "Set Artist")
+
+    def test_songs_from_setlist_string_cover_and_none_artist(self):
+        # String-shaped cover, and artist=None at the top level: no crash, artist "".
+        sl = {"artist": None, "sets": {"set": [{"song": [
+            {"name": "Wonderwall", "cover": "Oasis"},
+            {"name": "NoCover"},
+        ]}]}}
+        self.assertEqual(s.songs_from_setlist(sl), [
+            {"name": "Wonderwall", "artist": "", "cover": "Oasis"},
+            {"name": "NoCover", "artist": ""},
+        ])
+        # Per-set artist is the fallback when the setlist artist is None.
+        sl2 = {"artist": None, "sets": {"set": [{"artist": "Set Band", "song": [{"name": "Song"}]}]}}
+        self.assertEqual(s.songs_from_setlist(sl2), [{"name": "Song", "artist": "Set Band"}])
+        # Dict cover still works, string "false" tape is kept, True/int names handled.
+        sl3 = {"artist": {"name": "Band"}, "sets": {"set": [{"song": [
+            {"name": "Keep", "tape": "false", "cover": {"name": "Original"}},
+            {"name": "Skip", "tape": True},
+            {"name": 123},
+            "not-a-dict-song",
+        ]}]}}
+        self.assertEqual(s.songs_from_setlist(sl3),
+                         [{"name": "Keep", "artist": "Band", "cover": "Original"}])
+        self.assertEqual(s.songs_from_setlist(None), [])
+        self.assertEqual(s.songs_from_setlist({"artist": "Plain Band", "sets": {"set": [
+            {"song": [{"name": "Song"}]}]}}), [{"name": "Song", "artist": "Plain Band"}])
 
     def test_write_stats_regenerates_from_cache_without_network(self):
         state = {"shows": {"k": {"date": "2022-02-02", "sets": [
