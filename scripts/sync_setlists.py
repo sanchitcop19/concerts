@@ -129,6 +129,7 @@ def digest(name, uris):
 
 TOP_SONGS_LIMIT = 10
 RAREST_LIMIT = 20
+DROUGHTS_LIMIT = 20
 
 def build_setlist_stats(state, shows=None):
     """Distil cached state (data/setlists.json) + load_shows() output into dashboard stats.
@@ -141,14 +142,27 @@ def build_setlist_stats(state, shows=None):
     their names and meanings, and "version" stays 1. Emitted shape:
       shows: {show_key: {"date", "id" (URL slug, for the dashboard),
                          "sets": [{"artist", "songs": [names]}], "debuts": [names first heard here, as played]}}
-      songs: [{name, artist, count, plays, dates, first_heard, debut_show: {key, date}}]
+      songs: [{name, artist, count, plays, dates, first_heard, last_heard,
+               debut_show: {key, date}, last_show: {key, date}}]
              sorted most-heard first; "cover_artist" is present only when the cached song
-             carries cover info naming a different artist (see songs_from_setlist)
+             carries cover info naming a different artist (see songs_from_setlist).
+             "last_heard"/"last_show" mirror "first_heard"/"debut_show": last_heard is
+             null when the song has no dated occurrence, and last_show prefers the most
+             recent dated show, falling back to the last show overall (date null).
       covers: the subset of songs with "cover_artist", most-heard first
       most_heard: top TOP_SONGS_LIMIT of songs
       most_heard_by_artist: {artist: {"count", "songs": [names tied at that artist's max]}}
       rarest_witness: songs heard at exactly 1 show, latest first, capped at RAREST_LIMIT
-      totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers}
+      droughts: songs heard at >= 2 distinct shows with a dated last occurrence, longest
+             drought first (then song name, then artist), capped at DROUGHTS_LIMIT; each
+             entry is {song, artist, last_heard, days_since, count}. "days_since" is
+             measured to the dataset anchor: the maximum show date present in the input
+             (dated state entries, resolved via `shows` when an entry has no date, plus
+             dated shows in `shows` itself) — never the wall clock, so regenerating
+             `--stats-only` from the same cache is deterministic. Songs with no dated
+             occurrence are excluded (a drought cannot be computed honestly for them).
+      totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers,
+               songs_heard_twice_plus}
     """
     state = state or {}
     dates_by_key = {}
@@ -161,6 +175,24 @@ def build_setlist_stats(state, shows=None):
         if isinstance(entry, dict):
             entries.append((entry.get("date") or dates_by_key.get(key) or "", key, entry))
     entries.sort(key=lambda x: (x[0], x[1]))  # chronological, so first-seen casing wins
+
+    # Drought anchor: the maximum show date present in the input — every dated state
+    # entry (already resolved through `shows` above when the entry carried no date)
+    # and every dated show in `shows` itself. Never date.today(): the anchor is a
+    # property of the dataset, so output is reproducible from the same cache.
+    def _iso_date(value):
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    anchor = max((d for d in (_iso_date(e[0]) for e in entries)
+                  if d is not None), default=None)
+    for value in dates_by_key.values():
+        d = _iso_date(value)
+        if d is not None and (anchor is None or d > anchor):
+            anchor = d
 
     per_show, agg = {}, {}
     debut_order, debut_seen = {}, {}
@@ -188,10 +220,18 @@ def build_setlist_stats(state, shows=None):
                                      "plays": 0, "dates": set(),
                                      "first_key": key, "first_date": date_iso or None,
                                      "first_dated_key": key if date_iso else None,
-                                     "first_dated_date": date_iso or None, "cover_artist": None}
+                                     "first_dated_date": date_iso or None,
+                                     "last_key": key, "last_date": date_iso or None,
+                                     "last_dated_key": key if date_iso else None,
+                                     "last_dated_date": date_iso or None, "cover_artist": None}
                 elif date_iso and rec["first_dated_key"] is None:
                     # Entries are chronological, so the first dated occurrence is the earliest dated one.
                     rec["first_dated_key"], rec["first_dated_date"] = key, date_iso
+                rec["last_key"], rec["last_date"] = key, date_iso or None
+                if date_iso:
+                    # Chronological order: each dated occurrence supersedes the previous,
+                    # so this ends as the most recent dated show (max date, then max key).
+                    rec["last_dated_key"], rec["last_dated_date"] = key, date_iso
                 rec["show_keys"].add(key)
                 rec["plays"] += 1
                 if date_iso:
@@ -218,14 +258,23 @@ def build_setlist_stats(state, shows=None):
             return r["first_dated_key"], r["first_dated_date"]
         return r["first_key"], r["first_date"]
 
+    def last_of(r):  # mirrors debut_of: prefer the most recent dated show
+        if r["last_dated_key"] is not None:
+            return r["last_dated_key"], r["last_dated_date"]
+        return r["last_key"], r["last_date"]
+
     songs, debut_key_by_tk = [], {}
     for tk, r in agg.items():
         debut_key, debut_date = debut_of(r)
+        last_key, last_date = last_of(r)
         debut_key_by_tk[tk] = debut_key
+        song_dates = sorted(r["dates"])
         song = {"name": r["name"], "artist": r["artist"], "count": len(r["show_keys"]),
-                "plays": r["plays"], "dates": sorted(r["dates"]),
-                "first_heard": sorted(r["dates"])[0] if r["dates"] else None,
-                "debut_show": {"key": debut_key, "date": debut_date}}
+                "plays": r["plays"], "dates": song_dates,
+                "first_heard": song_dates[0] if song_dates else None,
+                "last_heard": song_dates[-1] if song_dates else None,
+                "debut_show": {"key": debut_key, "date": debut_date},
+                "last_show": {"key": last_key, "date": last_date}}
         if r["cover_artist"]:
             song["cover_artist"] = r["cover_artist"]
         songs.append(song)
@@ -249,12 +298,29 @@ def build_setlist_stats(state, shows=None):
     rarest = sorted((s for s in songs if s["count"] == 1),
                     key=lambda x: (x["first_heard"] or "", x["artist"].lower(), x["name"].lower()),
                     reverse=True)
+    # Droughts: >= 2 distinct shows and a dated last occurrence (undated songs are
+    # excluded — no honest days_since). Longest drought first; ties broken by song
+    # name, then artist (both case-insensitive, matching the `songs` sort above).
+    droughts = []
+    if anchor is not None:
+        for s in songs:
+            if s["count"] < 2 or not s["last_heard"]:
+                continue
+            last = _iso_date(s["last_heard"])
+            if last is None:
+                continue
+            droughts.append({"song": s["name"], "artist": s["artist"],
+                             "last_heard": s["last_heard"],
+                             "days_since": (anchor - last).days, "count": s["count"]})
+        droughts.sort(key=lambda x: (-x["days_since"], x["song"].lower(), x["artist"].lower()))
+        droughts = droughts[:DROUGHTS_LIMIT]
     return {"version": 1, "shows": per_show, "songs": songs, "covers": covers,
             "most_heard": songs[:TOP_SONGS_LIMIT], "most_heard_by_artist": most_by_artist,
-            "rarest_witness": rarest[:RAREST_LIMIT],
+            "rarest_witness": rarest[:RAREST_LIMIT], "droughts": droughts,
             "totals": {"shows_with_setlists": len(per_show), "distinct_songs": len(songs),
                        "song_plays": sum(s["plays"] for s in songs),
-                       "distinct_covers": len(covers)}}
+                       "distinct_covers": len(covers),
+                       "songs_heard_twice_plus": sum(1 for s in songs if s["count"] >= 2)}}
 
 
 # ---------- HTTP ----------

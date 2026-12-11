@@ -78,9 +78,11 @@ class Helpers(unittest.TestCase):
         by_name = {x["name"]: x for x in stats["songs"]}
         self.assertEqual(by_name["Harper"], {"name": "Harper", "artist": "Artist A", "count": 2,
                                              "plays": 2, "dates": ["2019-05-12", "2021-01-03"],
-                                             "first_heard": "2019-05-12",
+                                             "first_heard": "2019-05-12", "last_heard": "2021-01-03",
                                              "debut_show": {"key": "https://www.concertarchives.org/concerts/abc",
-                                                            "date": "2019-05-12"}})
+                                                            "date": "2019-05-12"},
+                                             "last_show": {"key": "https://www.concertarchives.org/concerts/def",
+                                                           "date": "2021-01-03"}})
         self.assertEqual((by_name["Solo"]["count"], by_name["Solo"]["plays"]), (1, 2))
         self.assertEqual(stats["most_heard"][0]["name"], "Harper")
         self.assertEqual(stats["most_heard_by_artist"]["Artist A"], {"count": 2, "songs": ["Harper"]})
@@ -88,7 +90,10 @@ class Helpers(unittest.TestCase):
         self.assertNotIn("Harper", [x["name"] for x in stats["rarest_witness"]])
         self.assertEqual(stats["rarest_witness"][0]["name"], "New Song")  # latest one-off first
         self.assertEqual(stats["totals"], {"shows_with_setlists": 3, "distinct_songs": 6, "song_plays": 8,
-                                           "distinct_covers": 0})
+                                           "distinct_covers": 0, "songs_heard_twice_plus": 1})
+        # Anchor is the max show date in the input (2021-01-03), where Harper was last heard.
+        self.assertEqual(stats["droughts"], [{"song": "Harper", "artist": "Artist A",
+                                               "last_heard": "2021-01-03", "days_since": 0, "count": 2}])
         show = stats["shows"]["https://www.concertarchives.org/concerts/abc"]
         self.assertEqual((show["date"], show["id"]), ("2019-05-12", "abc"))
         self.assertEqual(show["sets"][0]["songs"], ["Harper", "Mladek"])  # played order kept
@@ -98,8 +103,9 @@ class Helpers(unittest.TestCase):
 
     def test_build_stats_handles_missing_or_empty_state(self):
         empty = {"version": 1, "shows": {}, "songs": [], "covers": [], "most_heard": [], "most_heard_by_artist": {},
-                 "rarest_witness": [], "totals": {"shows_with_setlists": 0, "distinct_songs": 0, "song_plays": 0,
-                                                  "distinct_covers": 0}}
+                 "rarest_witness": [], "droughts": [],
+                 "totals": {"shows_with_setlists": 0, "distinct_songs": 0, "song_plays": 0,
+                            "distinct_covers": 0, "songs_heard_twice_plus": 0}}
         for state in (None, {}, {"shows": {}}, {"shows": None}, {"shows": {"k": None}}):
             self.assertEqual(s.build_setlist_stats(state), empty)
         # A song with no artist anywhere is listed per-show but not aggregated (and never crashes).
@@ -155,6 +161,131 @@ class Helpers(unittest.TestCase):
         self.assertEqual(stats["songs"][0]["debut_show"], {"key": "only", "date": None})
         self.assertEqual(stats["shows"]["only"]["debuts"], ["Song"])
 
+    def test_build_stats_last_heard_and_last_show_mirror_first(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {  # deliberately non-chronological insertion order
+            "show3": {"date": "2022-02-02", **show("Alpha", "Gamma")},
+            "show1": {"date": "2019-05-12", **show("Alpha", "Beta")},
+            "show2": {"date": "2021-01-03", **show("Alpha", "Alpha", "Gamma")},
+            "undated-mixed": show("Mixed"),
+            "mixed-a": {"date": "2020-06-01", **show("Mixed")},
+            "mixed-b": {"date": "2021-06-01", **show("Mixed")},
+            "undated-only": show("Lonely"),
+        }}
+        by_name = {x["name"]: x for x in s.build_setlist_stats(state)["songs"]}
+        alpha = by_name["Alpha"]
+        self.assertEqual((alpha["first_heard"], alpha["last_heard"]), ("2019-05-12", "2022-02-02"))
+        self.assertEqual(alpha["debut_show"], {"key": "show1", "date": "2019-05-12"})
+        self.assertEqual(alpha["last_show"], {"key": "show3", "date": "2022-02-02"})
+        self.assertEqual((alpha["count"], alpha["plays"]), (3, 4))  # repeat in one show: plays only
+        self.assertEqual(by_name["Gamma"]["last_show"], {"key": "show3", "date": "2022-02-02"})
+        # Mixed dated/undated: both ends prefer dated occurrences, mirroring debut_show.
+        mixed = by_name["Mixed"]
+        self.assertEqual((mixed["first_heard"], mixed["last_heard"]), ("2020-06-01", "2021-06-01"))
+        self.assertEqual(mixed["debut_show"], {"key": "mixed-a", "date": "2020-06-01"})
+        self.assertEqual(mixed["last_show"], {"key": "mixed-b", "date": "2021-06-01"})
+        # Undated only: last_heard is null exactly like first_heard; last_show mirrors debut_show.
+        lonely = by_name["Lonely"]
+        self.assertIsNone(lonely["first_heard"])
+        self.assertIsNone(lonely["last_heard"])
+        self.assertEqual(lonely["debut_show"], {"key": "undated-only", "date": None})
+        self.assertEqual(lonely["last_show"], {"key": "undated-only", "date": None})
+
+    def test_droughts_anchor_ordering_tiebreak_and_filters(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "old-a": {"date": "2019-01-05", **show("Old", "Beta")},
+            "old-b": {"date": "2020-02-29", **show("Old")},
+            "alpha-a": {"date": "2020-01-10", **show("Alpha")},
+            "tie": {"date": "2021-06-15", **show("Beta", "Alpha")},  # Beta inserted first
+            "recent-a": {"date": "2022-01-01", **show("Recent")},
+            "anchor": {"date": "2024-03-01", **show("Recent", "AnchorOnly")},
+            "solo": {"date": "2018-01-01", **show("SoloOld")},
+            "same": {"date": "2019-05-05", **show("SameShowTwice", "SameShowTwice")},
+            "undated1": show("UndatedTwice"),
+            "undated2": show("UndatedTwice"),
+        }}
+        stats = s.build_setlist_stats(state)
+        # Anchor is the max show date in the input (2024-03-01), never today:
+        # longest drought first, ties by song name (Alpha before Beta), then Recent at the anchor.
+        self.assertEqual(stats["droughts"], [
+            {"song": "Old", "artist": "A", "last_heard": "2020-02-29", "days_since": 1462, "count": 2},
+            {"song": "Alpha", "artist": "A", "last_heard": "2021-06-15", "days_since": 990, "count": 2},
+            {"song": "Beta", "artist": "A", "last_heard": "2021-06-15", "days_since": 990, "count": 2},
+            {"song": "Recent", "artist": "A", "last_heard": "2024-03-01", "days_since": 0, "count": 2},
+        ])
+        names = [d["song"] for d in stats["droughts"]]
+        self.assertNotIn("SoloOld", names)       # heard at only 1 show, however long ago
+        self.assertNotIn("SameShowTwice", names)  # 2 plays but 1 distinct show
+        self.assertNotIn("UndatedTwice", names)   # no dated occurrence: no honest days_since
+        self.assertNotIn("AnchorOnly", names)     # sets the anchor but heard only there
+        # ...yet the undated twice-heard song still counts in the twice-plus total.
+        self.assertEqual(stats["totals"]["songs_heard_twice_plus"], 5)
+        self.assertEqual(stats["totals"]["distinct_songs"], 8)
+        undated = {x["name"]: x for x in stats["songs"]}["UndatedTwice"]
+        self.assertIsNone(undated["last_heard"])
+        self.assertEqual(undated["last_show"], {"key": "undated2", "date": None})
+
+    def test_droughts_days_since_across_leap_and_month_boundaries(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "a": {"date": "2019-01-01", **show("LeapSong")},
+            "b": {"date": "2020-02-29", **show("LeapSong")},
+            "c": {"date": "2020-03-01", **show("MonthSong")},
+            "d": {"date": "2021-02-28", **show("MonthSong")},
+            "anchor": {"date": "2021-03-01", **show("AnchorSong")},
+        }}
+        stats = s.build_setlist_stats(state)
+        # 2020-02-29 -> 2021-03-01 is 366 days (leap day + a non-leap year past it);
+        # 2021-02-28 -> 2021-03-01 is exactly 1 day across the month boundary.
+        self.assertEqual(stats["droughts"], [
+            {"song": "LeapSong", "artist": "A", "last_heard": "2020-02-29", "days_since": 366, "count": 2},
+            {"song": "MonthSong", "artist": "A", "last_heard": "2021-02-28", "days_since": 1, "count": 2},
+        ])
+
+    def test_droughts_capped_at_20(self):
+        names = [f"Song{i:02d}" for i in range(25)]
+        def show():
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "s0": {"date": "2020-01-01", **show()},
+            "s1": {"date": "2020-01-02", **show()},
+            "anchor": {"date": "2020-01-03", "sets": [{"artist": "A", "songs": [
+                {"name": "AnchorSong", "artist": "A"}]}]},
+        }}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual(len(stats["droughts"]), 20)
+        self.assertEqual([d["song"] for d in stats["droughts"]], names[:20])  # all tied: name order
+        self.assertTrue(all(d["days_since"] == 1 and d["count"] == 2 for d in stats["droughts"]))
+        self.assertEqual(stats["totals"]["songs_heard_twice_plus"], 25)
+        self.assertEqual(stats["totals"]["distinct_songs"], 26)
+
+    def test_droughts_anchor_from_shows_fallback_and_no_anchor(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "k1": {"date": "2020-01-01", **show("OldTwice")},
+            "k2": {"date": "2020-01-02", **show("OldTwice")},
+            "k3": show("AnchorOnly"),  # date resolved via `shows` below
+        }}
+        shows = [{"key": "k3", "start": date(2023, 5, 10)}]
+        stats = s.build_setlist_stats(state, shows)
+        self.assertEqual(stats["shows"]["k3"]["date"], "2023-05-10")
+        self.assertEqual(stats["droughts"], [
+            {"song": "OldTwice", "artist": "A", "last_heard": "2020-01-02",
+             "days_since": 1224, "count": 2}])  # 2020-01-02 -> anchor 2023-05-10
+        # A dated show present only in `shows` is also part of the input anchor.
+        ghost = s.build_setlist_stats(state, shows + [{"key": "ghost", "start": date(2024, 1, 1)}])
+        self.assertEqual(ghost["droughts"][0]["days_since"], 1460)  # 2020-01-02 -> 2024-01-01
+        # No dated shows at all: no anchor, hence no droughts (but the total still counts).
+        plain = s.build_setlist_stats({"shows": {"u1": show("Twice"), "u2": show("Twice")}})
+        self.assertEqual(plain["droughts"], [])
+        self.assertEqual(plain["totals"]["songs_heard_twice_plus"], 1)
+        self.assertIsNone(plain["songs"][0]["last_heard"])
+
     def test_build_stats_covers_present_absent_and_same_artist(self):
         state = {"shows": {
             "s1": {"date": "2020-01-01", "sets": [{"artist": "Band", "songs": [
@@ -196,7 +327,8 @@ class Helpers(unittest.TestCase):
         self.assertEqual(stats["shows"]["real"]["debuts"], ["Real"])
         self.assertNotIn("only-pseudo", stats["shows"])
         self.assertEqual(stats["totals"], {"shows_with_setlists": 1, "distinct_songs": 1,
-                                           "song_plays": 1, "distinct_covers": 0})
+                                           "song_plays": 1, "distinct_covers": 0,
+                                           "songs_heard_twice_plus": 0})
         # The same guard applies when parsing a raw setlist.fm setlist.
         sl = {"artist": {"name": "A"}, "sets": {"set": [{"song": [
             {"name": "@Tape"}, {"name": "Real"}, {"name": "Intro", "tape": True}]}]}}
@@ -209,8 +341,10 @@ class Helpers(unittest.TestCase):
         self.assertEqual(stats["version"], 1)
         for key in ("shows", "songs", "most_heard", "most_heard_by_artist", "rarest_witness", "totals"):
             self.assertIn(key, stats)
+        self.assertIn("droughts", stats)  # additive top-level key; version stays 1
         for key in ("shows_with_setlists", "distinct_songs", "song_plays"):
             self.assertIn(key, stats["totals"])
+        self.assertIn("songs_heard_twice_plus", stats["totals"])
         for show in stats["shows"].values():
             for key in ("date", "id", "sets"):
                 self.assertIn(key, show)
@@ -219,10 +353,14 @@ class Helpers(unittest.TestCase):
         for song in stats["songs"]:
             self.assertTrue(old_song_keys.issubset(song))
             self.assertIn("debut_show", song)
+            self.assertIn("last_heard", song)  # additive per-song keys
+            self.assertIn("last_show", song)
         one = {x["name"]: x for x in stats["songs"]}["One"]
         self.assertEqual({k: one[k] for k in sorted(old_song_keys)},
                          {"artist": "A", "count": 1, "dates": ["2020-01-01"], "first_heard": "2020-01-01",
                           "name": "One", "plays": 1})
+        self.assertEqual(one["last_heard"], "2020-01-01")
+        self.assertEqual(one["last_show"], {"key": "k", "date": "2020-01-01"})
         # Derived views still expose the old fields through the same song dicts.
         self.assertEqual(stats["most_heard"][0]["first_heard"], "2020-01-01")
         self.assertEqual(stats["rarest_witness"][0]["name"], "Two")
