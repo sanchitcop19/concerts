@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0a10">
+<meta name="description" content="Upcoming Seattle and New York shows from SceneSoon, matched in your browser against the concert history in this repo.">
+<title>Discover — Sanchit's Concert Archive</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* Palette/fonts mirror the committed index.html (origin/master) — copied tokens only. */
+:root{
+  color-scheme:light;
+  --bg:#f4f2ee;--surface:#fcfcfb;--surface-2:#f0eee9;--line:#e4e1da;
+  --ink:#0f0e12;--ink-2:#4d4a55;--ink-3:#8a8691;
+  --accent:#6250d6;--accent-ink:#4a3bb3;
+  --shadow:0 1px 2px rgba(20,16,40,.04),0 8px 24px rgba(20,16,40,.06);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    color-scheme:dark;
+    --bg:#0e0d12;--surface:#17161c;--surface-2:#1f1e26;--line:#2a2833;
+    --ink:#f2f0f7;--ink-2:#bdb8c9;--ink-3:#837e8f;
+    --accent:#9085e9;--accent-ink:#b4abf2;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.25);
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+html,body{overscroll-behavior-y:none}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.display{font-family:"Bricolage Grotesque",Inter,system-ui,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:0 max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left))}
+a{color:inherit}
+.num{font-variant-numeric:tabular-nums}
+
+/* Hero: same dark gig-poster treatment as index.html */
+.hero{position:relative;overflow:hidden;color:#fff;background:#0b0a10;padding:calc(28px + env(safe-area-inset-top)) 0 36px;isolation:isolate}
+.hero::before{content:"";position:absolute;inset:-40% -10% auto -10%;height:140%;z-index:-1;
+  background:radial-gradient(40% 50% at 18% 30%,rgba(124,92,255,.55),transparent 70%),
+             radial-gradient(35% 45% at 82% 20%,rgba(255,77,141,.42),transparent 70%),
+             radial-gradient(45% 55% at 60% 90%,rgba(255,163,72,.22),transparent 70%);
+  filter:blur(10px)}
+.hero::after{content:"";position:absolute;inset:0;z-index:-1;opacity:.18;
+  background-image:radial-gradient(rgba(255,255,255,.5) 1px,transparent 1px);background-size:22px 22px;
+  mask-image:linear-gradient(to bottom,#000,transparent 85%)}
+.back{display:inline-flex;align-items:center;color:rgba(255,255,255,.8);text-decoration:none;font-weight:600;font-size:14px;margin:0 0 18px -4px;padding:6px 10px 6px 4px;border-radius:999px}
+.back:hover{background:rgba(255,255,255,.1);color:#fff}
+.eyebrow{font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:rgba(255,255,255,.62);font-weight:600}
+.hero h1{margin:10px 0 0;font-family:"Bricolage Grotesque",Inter,sans-serif;font-weight:800;line-height:.95;letter-spacing:-.04em;font-size:clamp(48px,10vw,96px)}
+.hero .explainer{margin:14px 0 0;max-width:62ch;color:rgba(255,255,255,.82);font-size:16px}
+.hero .profile-line{margin:10px 0 0;color:rgba(255,255,255,.55);font-size:13px}
+
+main{padding:28px 0 72px}
+section{margin-top:36px}
+section:first-child{margin-top:0}
+.sec-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.sec-head h2{margin:0;font:700 24px/1.2 "Bricolage Grotesque",Inter,sans-serif;letter-spacing:-.01em}
+.sec-head .count{color:var(--ink-3);font-size:13px;font-weight:600}
+.sec-head .hint{width:100%;margin:2px 0 0;color:var(--ink-3);font-size:13px}
+.grid{display:grid;gap:14px;margin-top:16px;grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:900px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:620px){.grid{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:var(--shadow);min-width:0;display:flex;flex-direction:column;gap:6px}
+.card h3{margin:0;font:700 17px/1.3 "Bricolage Grotesque",Inter,sans-serif;letter-spacing:-.01em;overflow-wrap:anywhere}
+.card .artists{margin:0;color:var(--ink-2);font-weight:600;font-size:14px}
+.card .meta{margin:0;color:var(--ink-2);font-size:14px}
+.card .venue{margin:0;color:var(--ink-3);font-size:13px}
+.card .price{margin:0;color:var(--accent-ink);font-weight:700;font-size:14px}
+.card .links{margin-top:auto;padding-top:10px;display:flex;flex-wrap:wrap;gap:8px}
+.btn{display:inline-flex;align-items:center;gap:6px;text-decoration:none;font:600 13px Inter,sans-serif;padding:7px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer}
+.btn:hover{border-color:var(--accent);color:var(--accent-ink)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{color:#fff;filter:brightness(1.08)}
+.empty,.linkout{border:1px dashed var(--line);border-radius:18px;padding:18px;color:var(--ink-2);background:var(--surface)}
+.empty{margin-top:16px}
+.linkout{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px}
+.linkout a{color:var(--accent-ink);font-weight:700;text-decoration:none}
+.linkout a:hover{text-decoration:underline;text-underline-offset:3px}
+.notice{margin-top:16px;border:1px solid var(--line);background:var(--surface);border-radius:18px;padding:14px 18px;color:var(--ink-2);font-size:14px;box-shadow:var(--shadow)}
+.notice a{color:var(--accent-ink);font-weight:700;text-decoration:none}
+.notice a:hover{text-decoration:underline;text-underline-offset:3px}
+footer{color:var(--ink-3);font-size:13px;padding:0 0 40px}
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <a class="back" href="index.html">← Your concert archive</a>
+    <div class="eyebrow">SceneSoon · Seattle &amp; New York</div>
+    <h1>Discover</h1>
+    <p class="explainer">Upcoming shows matched against your concert history. History stays in this repo's public data; matching happens in your browser.</p>
+    <p class="profile-line" id="profileLine">Loading your taste profile…</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="failures" hidden></div>
+
+  <section aria-labelledby="tonightTitle">
+    <div class="sec-head">
+      <h2 id="tonightTitle">Tonight</h2>
+      <span class="count num" id="tonightCount"></span>
+      <p class="hint">Today's timed shows in Seattle and New York, soonest first.</p>
+    </div>
+    <div class="grid" id="tonightGrid"></div>
+    <div class="empty" id="tonightEmpty">Loading tonight's shows…</div>
+  </section>
+
+  <section aria-labelledby="becauseTitle">
+    <div class="sec-head">
+      <h2 id="becauseTitle">Because you saw them live</h2>
+      <span class="count num" id="becauseCount"></span>
+      <p class="hint">Artists from your most-seen and most recent shows (data/taste-profile.json), ranked by how often you've seen them.</p>
+    </div>
+    <div class="grid" id="becauseGrid"></div>
+    <div class="empty" id="becauseEmpty">Loading…</div>
+  </section>
+
+  <section aria-labelledby="venuesTitle">
+    <div class="sec-head">
+      <h2 id="venuesTitle">At venues you love</h2>
+      <span class="count num" id="venuesCount"></span>
+      <p class="hint">Upcoming shows at your most-visited venues.</p>
+    </div>
+    <div class="grid" id="venuesGrid"></div>
+    <div class="empty" id="venuesEmpty">Loading…</div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Listings from SceneSoon. Your concert history is this repo's public <code>data/taste-profile.json</code>; it is fetched and matched locally — nothing is sent to SceneSoon.</p>
+</footer>
+
+<script>
+"use strict";
+// SceneSoon production origin, verified in the sibling showday repo (read-only):
+// packages/contracts/openapi.yaml `servers: - url: https://scenesoon.vercel.app`,
+// apps/ios/project.yml SHOWDAY_API_BASE_URL, and apps/ios Showday EventService
+// defaultAPIBaseURL all agree. No scenesoon.com origin exists in that repo, so
+// the custom domain in the original brief is not used. This page relies on the
+// API sending `Access-Control-Allow-Origin: *` (parallel SceneSoon change).
+const API = "https://scenesoon.vercel.app";
+const PROFILE_URL = "data/taste-profile.json";
+const CITIES = [
+  { slug: "seattle", label: "Seattle", timeZone: "America/Los_Angeles" },
+  { slug: "new-york", label: "New York", timeZone: "America/New_York" },
+];
+const DAYS_AHEAD = 7; // today .. today+7 inclusive, per city timezone
+const CAP = 12;
+
+// ---------- pure helpers ----------
+
+// Same grouping rule as scripts/build_taste_profile.py normalize(): NFKD-fold
+// to ASCII, lowercase, punctuation becomes a separator, one leading "the " gone.
+function normalizeName(s) {
+  const folded = String(s == null ? "" : s).normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "").toLowerCase(); // strip combining diacritics (U+0300–U+036F)
+  let key = folded.replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+  if (key.startsWith("the ")) key = key.slice(4).trim();
+  return key;
+}
+
+function cityTodayYMD(timeZone, now) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(now || new Date());
+  const get = (t) => parts.find((p) => p.type === t).value;
+  return get("year") + "-" + get("month") + "-" + get("day");
+}
+
+function addDaysYMD(ymd, days) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d) + days * 86400000).toISOString().slice(0, 10);
+}
+
+function datesForCity(city, now) {
+  const today = cityTodayYMD(city.timeZone, now);
+  const dates = [];
+  for (let i = 0; i <= DAYS_AHEAD; i++) dates.push(addDaysYMD(today, i));
+  return { today, dates };
+}
+
+function fmtDateLabel(ymd, timeZone) {
+  const [y, m, d] = String(ymd || "").split("-").map(Number);
+  if (!y || !m || !d) return String(ymd || "");
+  // Noon UTC is the same calendar day in both US zones.
+  const dt = new Date(Date.UTC(y, m - 1, d, 12));
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: timeZone || "UTC", weekday: "short", month: "short", day: "numeric",
+    }).format(dt);
+  } catch (_) {
+    return String(ymd);
+  }
+}
+
+function fmtTime(hhmmss) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(hhmmss || ""));
+  if (!m) return "";
+  let h = Number(m[1]);
+  const suffix = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return h + ":" + m[2] + " " + suffix;
+}
+
+function fmtPrice(priceRange) {
+  if (!priceRange || typeof priceRange !== "object") return "";
+  const fmt = (n) => {
+    try {
+      return new Intl.NumberFormat("en-US", { style: "currency", currency: priceRange.currency }).format(n);
+    } catch (_) {
+      return String(priceRange.currency || "") + n;
+    }
+  };
+  const { minimum, maximum } = priceRange;
+  const hasMin = typeof minimum === "number" && Number.isFinite(minimum);
+  const hasMax = typeof maximum === "number" && Number.isFinite(maximum);
+  if (hasMin && hasMax && minimum !== maximum) return fmt(minimum) + "–" + fmt(maximum);
+  if (hasMin) return (hasMax ? "" : "From ") + fmt(minimum);
+  if (hasMax) return "Up to " + fmt(maximum);
+  return "";
+}
+
+function safeUrl(u) {
+  if (typeof u !== "string" || !u) return null;
+  try {
+    const url = new URL(u, API + "/");
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function artistsOf(ev) {
+  return Array.isArray(ev.artists) ? ev.artists.filter((a) => typeof a === "string" && a.trim()) : [];
+}
+
+function eventSortKey(item) {
+  const ev = item.ev;
+  return [ev.localDate || item.date, ev.localTime || "99:99:99", ev.title || "", ev.id || ""].join("|");
+}
+
+function compareEvents(a, b) {
+  const ka = eventSortKey(a), kb = eventSortKey(b);
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+// ---------- .ics (simplified mirror of SceneSoon's calendar.ts) ----------
+
+function escapeIcs(text) {
+  return String(text == null ? "" : text)
+    .replace(/\\/g, "\\\\").replace(/\r?\n|\r/g, "\\n")
+    .replace(/;/g, "\\;").replace(/,/g, "\\,");
+}
+
+function icsTimestamp(date) {
+  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
+
+function calendarNotes(ev) {
+  const artists = artistsOf(ev);
+  return [
+    ev.doorsTime ? "Doors: " + fmtTime(ev.doorsTime) + " (venue local time)" : null,
+    ev.localTime ? "Listed start: " + fmtTime(ev.localTime) + (ev.timeZone ? " (" + ev.timeZone + ")" : "") : "Show time has not been announced. Check the listing before heading out.",
+    artists.length ? "Lineup: " + artists.join(" / ") : null,
+    ev.ticketURL ? "Tickets: " + ev.ticketURL : null,
+    ev.sourceURL && ev.sourceURL !== ev.ticketURL ? "Listing: " + ev.sourceURL : null,
+    ev.localTime ? "End time is estimated at 3 hours after the start; adjust it as needed." : null,
+    "Saved with SceneSoon.",
+  ].filter(Boolean).join("\n");
+}
+
+function calendarFile(ev) {
+  const start = new Date(ev.startAt);
+  const timed = Boolean(ev.localTime) && Number.isFinite(start.getTime());
+  const lines = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SceneSoon//Shows//EN", "CALSCALE:GREGORIAN",
+    "BEGIN:VEVENT",
+    "UID:" + encodeURIComponent(String(ev.id || "show")) + "@scenesoon",
+    "DTSTAMP:" + icsTimestamp(new Date()),
+    ...(timed
+      ? ["DTSTART:" + icsTimestamp(start), "DTEND:" + icsTimestamp(new Date(start.getTime() + 3 * 60 * 60 * 1000))]
+      : ["DTSTART;VALUE=DATE:" + String(ev.localDate || "").replace(/-/g, ""),
+         "DTEND;VALUE=DATE:" + addDaysYMD(ev.localDate || "1970-01-01", 1).replace(/-/g, "")]),
+    "SUMMARY:" + escapeIcs(ev.title || artistsOf(ev).join(", ") || "Show"),
+    "LOCATION:" + escapeIcs([ev.venue && ev.venue.name, ev.venue && ev.venue.address, ev.venue && ev.venue.city].filter(Boolean).join(", ")),
+    "DESCRIPTION:" + escapeIcs(calendarNotes(ev)),
+    "BEGIN:VALARM", "TRIGGER:" + (timed ? "-PT2H" : "-P1D"), "ACTION:DISPLAY",
+    "DESCRIPTION:" + escapeIcs(ev.title || "Show"), "END:VALARM", "END:VEVENT", "END:VCALENDAR",
+  ];
+  return lines.join("\r\n") + "\r\n";
+}
+
+function downloadCalendar(ev) {
+  const slug = String(ev.title || "show").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "show";
+  const blob = new Blob([calendarFile(ev)], { type: "text/calendar;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = slug + "-" + (ev.localDate || "show") + ".ics";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------- rendering (DOM only — API strings never go through innerHTML) ----------
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function linkBtn(text, href, primary) {
+  const a = el("a", "btn" + (primary ? " primary" : ""), text);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+
+function cardFor(item) {
+  const ev = item.ev;
+  const tz = ev.timeZone || item.city.timeZone;
+  const card = el("article", "card");
+
+  const title = (typeof ev.title === "string" && ev.title.trim()) ? ev.title : (artistsOf(ev).join(", ") || "Untitled show");
+  card.appendChild(el("h3", null, title));
+
+  const artists = artistsOf(ev);
+  if (artists.length) card.appendChild(el("p", "artists", artists.join(", ")));
+
+  const when = [fmtDateLabel(ev.localDate || item.date, tz)].filter(Boolean);
+  const startLine = ev.localTime ? fmtTime(ev.localTime) : "";
+  const doorsLine = ev.doorsTime ? "Doors " + fmtTime(ev.doorsTime) : "";
+  if (startLine) when.push(startLine);
+  if (doorsLine) when.push(doorsLine);
+  if (!ev.localTime) when.push("Time TBA");
+  card.appendChild(el("p", "meta num", when.join(" · ")));
+
+  if (ev.venue && (ev.venue.name || ev.venue.city)) {
+    card.appendChild(el("p", "venue", [ev.venue.name, ev.venue.city].filter(Boolean).join(" · ")));
+  }
+
+  const price = fmtPrice(ev.priceRange);
+  if (price) card.appendChild(el("p", "price num", price));
+
+  const links = el("div", "links");
+  const tickets = safeUrl(ev.ticketURL);
+  if (tickets) links.appendChild(linkBtn("Tickets ↗", tickets, true));
+  const listing = safeUrl(ev.sourceURL);
+  if (listing && listing !== tickets) links.appendChild(linkBtn("Listing ↗", listing, false));
+  const calBtn = el("button", "btn", "Add to calendar");
+  calBtn.type = "button";
+  calBtn.addEventListener("click", () => downloadCalendar(ev));
+  links.appendChild(calBtn);
+  links.appendChild(linkBtn("Open in SceneSoon ↗", API + "/", false));
+  card.appendChild(links);
+  return card;
+}
+
+function linkOutCard(city) {
+  const card = el("div", "card");
+  card.appendChild(el("h3", null, city.label));
+  const p = el("p", "meta", "Couldn't load these listings here. Browse them on SceneSoon instead:");
+  const links = el("div", "links");
+  links.appendChild(linkBtn("See all " + city.label + " shows on SceneSoon ↗", API + "/", true));
+  card.appendChild(p);
+  card.appendChild(links);
+  return card;
+}
+
+function renderSection(gridId, emptyId, countId, items, emptyText, linkOutCities) {
+  const grid = document.getElementById(gridId);
+  const empty = document.getElementById(emptyId);
+  const count = document.getElementById(countId);
+  grid.replaceChildren(...items.map(cardFor));
+  count.textContent = items.length ? items.length + " shown" : "";
+  const showEmpty = items.length === 0;
+  empty.hidden = !showEmpty;
+  if (showEmpty) {
+    empty.textContent = emptyText;
+    if (linkOutCities && linkOutCities.length) {
+      const wrap = el("div", "links");
+      wrap.style.marginTop = "10px";
+      for (const city of linkOutCities) {
+        wrap.appendChild(linkBtn("See all " + city.label + " shows on SceneSoon ↗", API + "/", false));
+      }
+      empty.appendChild(document.createElement("br"));
+      empty.appendChild(wrap);
+    }
+  }
+  // Link-out cards for a city whose lookups all failed (even when other
+  // cities produced cards): degrade that part of the section to a link-out.
+  if (linkOutCities && linkOutCities.length && items.length) {
+    for (const city of linkOutCities) grid.appendChild(linkOutCard(city));
+  }
+}
+
+// ---------- data ----------
+
+async function fetchJson(url) {
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error("HTTP " + res.status + " for " + url);
+  return res.json();
+}
+
+function profileMaps(profile) {
+  const counts = new Map();
+  for (const a of (profile && Array.isArray(profile.topArtists) ? profile.topArtists : [])) {
+    const key = normalizeName(a && a.name);
+    if (key && typeof a.count === "number") counts.set(key, Math.max(counts.get(key) || 0, a.count));
+  }
+  const recent = new Set();
+  for (const a of (profile && Array.isArray(profile.recentArtists) ? profile.recentArtists : [])) {
+    const key = normalizeName(a && a.name);
+    if (key) recent.add(key);
+  }
+  const venues = new Set();
+  for (const v of (profile && Array.isArray(profile.topVenues) ? profile.topVenues : [])) {
+    const key = normalizeName(v && v.name);
+    if (key) venues.add(key);
+  }
+  return { counts, recent, venues };
+}
+
+async function init() {
+  const profileLine = document.getElementById("profileLine");
+
+  // Profile and schedule are independent: Tonight can render either way.
+  const profilePromise = fetchJson(PROFILE_URL).then(
+    (profile) => ({ ok: true, profile }),
+    () => ({ ok: false, profile: null }),
+  );
+
+  const requests = [];
+  const cityInfo = CITIES.map((city) => {
+    const { today, dates } = datesForCity(city);
+    return { city, today, dates };
+  });
+  for (const info of cityInfo) {
+    for (const date of info.dates) {
+      const url = API + "/api/v1/events?city=" + encodeURIComponent(info.city.slug) + "&date=" + encodeURIComponent(date);
+      requests.push(fetchJson(url).then(
+        (data) => ({ ok: true, city: info.city, today: info.today, date, events: Array.isArray(data && data.events) ? data.events : [] }),
+        () => ({ ok: false, city: info.city, today: info.today, date, events: [] }),
+      ));
+    }
+  }
+  // Promise.allSettled semantics: each promise above already folds rejection
+  // into { ok:false }, and allSettled keeps one bad city/date from sinking the rest.
+  const settled = await Promise.allSettled(requests);
+  const results = settled.map((s) => (s.status === "fulfilled" ? s.value : { ok: false, city: CITIES[0], today: "", date: "", events: [] }));
+
+  const failures = results.filter((r) => !r.ok);
+  const failedCities = CITIES.filter((c) => {
+    const mine = results.filter((r) => r.city && r.city.slug === c.slug);
+    return mine.length > 0 && mine.every((r) => !r.ok);
+  });
+
+  if (failures.length) {
+    const box = document.getElementById("failures");
+    box.hidden = false;
+    const notice = el("div", "notice");
+    const byCity = new Map();
+    for (const f of failures) {
+      if (!byCity.has(f.city.label)) byCity.set(f.city.label, []);
+      byCity.get(f.city.label).push(fmtDateLabel(f.date, f.city.timeZone));
+    }
+    const parts = [...byCity.entries()].map(([label, ds]) => label + ": " + ds.join(", "));
+    notice.appendChild(el("span", null, "Some SceneSoon lookups didn't come back (" + parts.join(" · ") + "). "));
+    for (const city of CITIES) {
+      if (byCity.has(city.label)) {
+        notice.appendChild(linkBtn("See all " + city.label + " shows on SceneSoon ↗", API + "/", false));
+        notice.appendChild(document.createTextNode(" "));
+      }
+    }
+    box.appendChild(notice);
+  }
+
+  // Flatten + dedupe identical event ids across city/date responses.
+  const seen = new Set();
+  const items = [];
+  for (const r of results) {
+    if (!r.ok) continue;
+    for (const ev of r.events) {
+      if (!ev || typeof ev !== "object" || !ev.id) continue;
+      if (seen.has(ev.id)) continue;
+      seen.add(ev.id);
+      items.push({ ev, city: r.city, date: r.date, today: r.today });
+    }
+  }
+
+  // 1) Tonight — today's events (per the event city's timezone) with a time.
+  const tonight = items
+    .filter((it) => it.ev.localTime && (it.ev.localDate || it.date) === it.today)
+    .sort((a, b) => {
+      const ka = a.ev.localTime || "", kb = b.ev.localTime || "";
+      if (ka !== kb) return ka < kb ? -1 : 1;
+      return compareEvents(a, b);
+    })
+    .slice(0, CAP);
+  const used = new Set(tonight.map((it) => it.ev.id));
+
+  const prof = await profilePromise;
+  const maps = profileMaps(prof.profile);
+  if (prof.ok && prof.profile) {
+    const bits = [];
+    if (typeof prof.profile.totalShows === "number") bits.push(prof.profile.totalShows + " shows in your history");
+    if (prof.profile.anchorDate) bits.push("through " + prof.profile.anchorDate);
+    profileLine.textContent = bits.length ? "Matched against " + bits.join(" ") + "." : "Matched against your concert history.";
+  } else {
+    profileLine.textContent = "Couldn't load data/taste-profile.json, so personalized sections are unavailable — Tonight still works.";
+  }
+
+  renderSection("tonightGrid", "tonightEmpty", "tonightCount", tonight,
+    failures.length === results.length
+      ? "SceneSoon didn't answer for any city/date. Try the link-out below."
+      : "No timed shows listed for tonight in Seattle or New York.",
+    failedCities);
+
+  // 2) Because you saw them live — artist ∩ (topArtists ∪ recentArtists),
+  //    ranked by profile count desc (recent-only matches rank as 0), then date asc.
+  const because = items
+    .filter((it) => !used.has(it.ev.id))
+    .map((it) => {
+      let best = -1;
+      for (const name of artistsOf(it.ev)) {
+        const key = normalizeName(name);
+        if (maps.counts.has(key)) best = Math.max(best, maps.counts.get(key));
+        else if (maps.recent.has(key)) best = Math.max(best, 0);
+      }
+      return { it, best };
+    })
+    .filter((x) => x.best >= 0)
+    .sort((a, b) => (a.best !== b.best ? b.best - a.best : compareEvents(a.it, b.it)))
+    .slice(0, CAP)
+    .map((x) => x.it);
+  for (const it of because) used.add(it.ev.id);
+
+  renderSection("becauseGrid", "becauseEmpty", "becauseCount", because,
+    prof.ok
+      ? "No upcoming shows by artists from your history in the next 7 days."
+      : "Couldn't load your taste profile (data/taste-profile.json), so personalized picks are unavailable.",
+    failedCities);
+
+  // 3) At venues you love — normalized venue name ∈ topVenues.
+  const venues = items
+    .filter((it) => !used.has(it.ev.id) && it.ev.venue && maps.venues.has(normalizeName(it.ev.venue.name)))
+    .sort(compareEvents)
+    .slice(0, CAP);
+
+  renderSection("venuesGrid", "venuesEmpty", "venuesCount", venues,
+    prof.ok
+      ? "No upcoming shows at your favorite venues in the next 7 days."
+      : "Couldn't load your taste profile (data/taste-profile.json), so favorite-venue picks are unavailable.",
+    failedCities);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", () => {
+    init().catch(() => {
+      const line = document.getElementById("profileLine");
+      if (line) line.textContent = "Something went wrong loading shows. SceneSoon itself may still be reachable — use the link-outs above.";
+      for (const id of ["tonightEmpty", "becauseEmpty", "venuesEmpty"]) {
+        const node = document.getElementById(id);
+        if (node) { node.hidden = false; node.textContent = "Couldn't load shows right now."; }
+      }
+    });
+  });
+}
+</script>
+</body>
+</html>
