@@ -130,6 +130,7 @@ def digest(name, uris):
 TOP_SONGS_LIMIT = 10
 RAREST_LIMIT = 20
 DROUGHTS_LIMIT = 20
+LONGEST_GAPS_LIMIT = 20
 
 def build_setlist_stats(state, shows=None):
     """Distil cached state (data/setlists.json) + load_shows() output into dashboard stats.
@@ -142,13 +143,16 @@ def build_setlist_stats(state, shows=None):
     their names and meanings, and "version" stays 1. Emitted shape:
       shows: {show_key: {"date", "id" (URL slug, for the dashboard),
                          "sets": [{"artist", "songs": [names]}], "debuts": [names first heard here, as played]}}
-      songs: [{name, artist, count, plays, dates, first_heard, last_heard,
+      songs: [{name, artist, count, plays, dates, first_heard, last_heard, max_gap_days,
                debut_show: {key, date}, last_show: {key, date}}]
              sorted most-heard first; "cover_artist" is present only when the cached song
              carries cover info naming a different artist (see songs_from_setlist).
              "last_heard"/"last_show" mirror "first_heard"/"debut_show": last_heard is
              null when the song has no dated occurrence, and last_show prefers the most
              recent dated show, falling back to the last show overall (date null).
+             "max_gap_days" is the largest gap in days between consecutive distinct
+             hearing dates (see longest_gaps below), and null when the song has fewer
+             than 2 distinct dated hearing dates.
       covers: the subset of songs with "cover_artist", most-heard first
       most_heard: top TOP_SONGS_LIMIT of songs
       most_heard_by_artist: {artist: {"count", "songs": [names tied at that artist's max]}}
@@ -161,6 +165,18 @@ def build_setlist_stats(state, shows=None):
              dated shows in `shows` itself) — never the wall clock, so regenerating
              `--stats-only` from the same cache is deterministic. Songs with no dated
              occurrence are excluded (a drought cannot be computed honestly for them).
+      longest_gaps: songs with >= 2 distinct hearing dates, largest gap between
+             consecutive distinct hearing dates first (then song name, then artist —
+             both case-insensitive, matching the `songs`/`droughts` sorts), capped at
+             LONGEST_GAPS_LIMIT; each entry is {song, artist, gap_days, from_date,
+             to_date, count} for that song's maximum gap, where "count" is the song's
+             distinct-show count (as in `droughts`). Gap semantics: only distinct
+             dated hearing dates are considered — undated occurrences are excluded
+             exactly as in `droughts`, and multiple plays (or shows) on the same date
+             count once per date, so a same-day repeat never creates a 0-day gap nor
+             splits one. If a song's maximum gap occurs more than once, the earliest
+             gap wins (first maximum in chronological order). Derived solely from the
+             input dates — never the wall clock — so output is deterministic.
       totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers,
                songs_heard_twice_plus}
     """
@@ -187,6 +203,23 @@ def build_setlist_stats(state, shows=None):
             return date.fromisoformat(value)
         except ValueError:
             return None
+
+    def _max_gap(dates):
+        # (gap_days, from_date, to_date) for the largest gap between consecutive
+        # distinct dates in `dates` (already the sorted distinct set for a song),
+        # or None when fewer than 2 dates parse. Strict ">" keeps the earliest gap
+        # when the maximum ties. Unparseable dates are skipped, as in droughts.
+        best = prev = None
+        for iso in dates:
+            d = _iso_date(iso)
+            if d is None:
+                continue
+            if prev is not None:
+                gap = (d - prev[0]).days
+                if best is None or gap > best[0]:
+                    best = (gap, prev[1], iso)
+            prev = (d, iso)
+        return best
     anchor = max((d for d in (_iso_date(e[0]) for e in entries)
                   if d is not None), default=None)
     for value in dates_by_key.values():
@@ -269,10 +302,12 @@ def build_setlist_stats(state, shows=None):
         last_key, last_date = last_of(r)
         debut_key_by_tk[tk] = debut_key
         song_dates = sorted(r["dates"])
+        gap = _max_gap(song_dates)  # distinct dates only: same-day repeats count once
         song = {"name": r["name"], "artist": r["artist"], "count": len(r["show_keys"]),
                 "plays": r["plays"], "dates": song_dates,
                 "first_heard": song_dates[0] if song_dates else None,
                 "last_heard": song_dates[-1] if song_dates else None,
+                "max_gap_days": gap[0] if gap else None,
                 "debut_show": {"key": debut_key, "date": debut_date},
                 "last_show": {"key": last_key, "date": last_date}}
         if r["cover_artist"]:
@@ -314,9 +349,23 @@ def build_setlist_stats(state, shows=None):
                              "days_since": (anchor - last).days, "count": s["count"]})
         droughts.sort(key=lambda x: (-x["days_since"], x["song"].lower(), x["artist"].lower()))
         droughts = droughts[:DROUGHTS_LIMIT]
+    # Longest gaps: >= 2 distinct hearing dates (undated excluded, same-day repeats
+    # count once per date — see _max_gap). Largest gap first; ties broken by song
+    # name, then artist (both case-insensitive, matching the sorts above).
+    longest_gaps = []
+    for song in songs:
+        gap = _max_gap(song["dates"])
+        if gap is None:
+            continue
+        longest_gaps.append({"song": song["name"], "artist": song["artist"],
+                             "gap_days": gap[0], "from_date": gap[1], "to_date": gap[2],
+                             "count": song["count"]})
+    longest_gaps.sort(key=lambda x: (-x["gap_days"], x["song"].lower(), x["artist"].lower()))
+    longest_gaps = longest_gaps[:LONGEST_GAPS_LIMIT]
     return {"version": 1, "shows": per_show, "songs": songs, "covers": covers,
             "most_heard": songs[:TOP_SONGS_LIMIT], "most_heard_by_artist": most_by_artist,
             "rarest_witness": rarest[:RAREST_LIMIT], "droughts": droughts,
+            "longest_gaps": longest_gaps,
             "totals": {"shows_with_setlists": len(per_show), "distinct_songs": len(songs),
                        "song_plays": sum(s["plays"] for s in songs),
                        "distinct_covers": len(covers),

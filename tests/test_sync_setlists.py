@@ -79,11 +79,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual(by_name["Harper"], {"name": "Harper", "artist": "Artist A", "count": 2,
                                              "plays": 2, "dates": ["2019-05-12", "2021-01-03"],
                                              "first_heard": "2019-05-12", "last_heard": "2021-01-03",
+                                             "max_gap_days": 602,
                                              "debut_show": {"key": "https://www.concertarchives.org/concerts/abc",
                                                             "date": "2019-05-12"},
                                              "last_show": {"key": "https://www.concertarchives.org/concerts/def",
                                                            "date": "2021-01-03"}})
         self.assertEqual((by_name["Solo"]["count"], by_name["Solo"]["plays"]), (1, 2))
+        self.assertIsNone(by_name["Solo"]["max_gap_days"])  # 2 plays, 1 distinct date
         self.assertEqual(stats["most_heard"][0]["name"], "Harper")
         self.assertEqual(stats["most_heard_by_artist"]["Artist A"], {"count": 2, "songs": ["Harper"]})
         self.assertEqual(stats["most_heard_by_artist"]["Artist C"], {"count": 1, "songs": ["Ex", "Why"]})
@@ -94,6 +96,9 @@ class Helpers(unittest.TestCase):
         # Anchor is the max show date in the input (2021-01-03), where Harper was last heard.
         self.assertEqual(stats["droughts"], [{"song": "Harper", "artist": "Artist A",
                                                "last_heard": "2021-01-03", "days_since": 0, "count": 2}])
+        self.assertEqual(stats["longest_gaps"], [{"song": "Harper", "artist": "Artist A",
+                                                   "gap_days": 602, "from_date": "2019-05-12",
+                                                   "to_date": "2021-01-03", "count": 2}])
         show = stats["shows"]["https://www.concertarchives.org/concerts/abc"]
         self.assertEqual((show["date"], show["id"]), ("2019-05-12", "abc"))
         self.assertEqual(show["sets"][0]["songs"], ["Harper", "Mladek"])  # played order kept
@@ -103,7 +108,7 @@ class Helpers(unittest.TestCase):
 
     def test_build_stats_handles_missing_or_empty_state(self):
         empty = {"version": 1, "shows": {}, "songs": [], "covers": [], "most_heard": [], "most_heard_by_artist": {},
-                 "rarest_witness": [], "droughts": [],
+                 "rarest_witness": [], "droughts": [], "longest_gaps": [],
                  "totals": {"shows_with_setlists": 0, "distinct_songs": 0, "song_plays": 0,
                             "distinct_covers": 0, "songs_heard_twice_plus": 0}}
         for state in (None, {}, {"shows": {}}, {"shows": None}, {"shows": {"k": None}}):
@@ -286,6 +291,143 @@ class Helpers(unittest.TestCase):
         self.assertEqual(plain["totals"]["songs_heard_twice_plus"], 1)
         self.assertIsNone(plain["songs"][0]["last_heard"])
 
+    def test_longest_gaps_selects_max_consecutive_gap_not_first_or_last(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {  # deliberately non-chronological insertion order
+            "s4": {"date": "2020-03-11", **show("Middle")},
+            "s3": {"date": "2020-03-01", **show("Middle")},
+            "s2": {"date": "2020-01-11", **show("Middle", "TieWithin")},
+            "s1": {"date": "2020-01-01", **show("Middle", "TieWithin")},
+            "s5": {"date": "2020-01-21", **show("TieWithin")},
+        }}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual(stats["version"], 1)
+        # Middle gaps are 10, 50, 10: the maximum is the middle gap, neither
+        # the first nor the last. TieWithin gaps are 10, 10: earliest wins.
+        self.assertEqual(stats["longest_gaps"], [
+            {"song": "Middle", "artist": "A", "gap_days": 50, "from_date": "2020-01-11",
+             "to_date": "2020-03-01", "count": 4},
+            {"song": "TieWithin", "artist": "A", "gap_days": 10, "from_date": "2020-01-01",
+             "to_date": "2020-01-11", "count": 3},
+        ])
+        by_name = {x["name"]: x for x in stats["songs"]}
+        self.assertEqual(by_name["Middle"]["max_gap_days"], 50)
+        self.assertEqual(by_name["TieWithin"]["max_gap_days"], 10)
+        # Deterministic: same input, same output, no wall-clock involvement.
+        self.assertEqual(s.build_setlist_stats(state)["longest_gaps"], stats["longest_gaps"])
+
+    def test_longest_gaps_same_day_duplicates_count_once_per_date(self):
+        state = {"shows": {
+            "a": {"date": "2020-01-01", "sets": [{"artist": "A", "songs": [
+                {"name": "PlayedTwiceSameShow", "artist": "A"},
+                {"name": "PlayedTwiceSameShow", "artist": "A"},
+                {"name": "TwoShowsSameDate", "artist": "A"},
+                {"name": "SameDateOnly", "artist": "A"}]}]},
+            "a2": {"date": "2020-01-01", "sets": [{"artist": "A", "songs": [
+                {"name": "TwoShowsSameDate", "artist": "A"},
+                {"name": "SameDateOnly", "artist": "A"}]}]},
+            "b": {"date": "2020-01-11", "sets": [{"artist": "A", "songs": [
+                {"name": "PlayedTwiceSameShow", "artist": "A"},
+                {"name": "TwoShowsSameDate", "artist": "A"}]}]},
+        }}
+        stats = s.build_setlist_stats(state)
+        # Same-day repeats (same show or two shows on one date) count once per
+        # date: the gap is 2020-01-01 -> 2020-01-11 = 10, never a 0-day gap.
+        self.assertEqual(stats["longest_gaps"], [
+            {"song": "PlayedTwiceSameShow", "artist": "A", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 2},
+            {"song": "TwoShowsSameDate", "artist": "A", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 3},
+        ])
+        by_name = {x["name"]: x for x in stats["songs"]}
+        self.assertEqual(by_name["PlayedTwiceSameShow"]["plays"], 3)
+        self.assertEqual(by_name["PlayedTwiceSameShow"]["max_gap_days"], 10)
+        self.assertIsNone(by_name["SameDateOnly"]["max_gap_days"])  # one distinct date
+
+    def test_longest_gaps_tie_break_by_song_then_artist(self):
+        # Every song has the same 10-day gap; insertion order is the reverse of
+        # the expected ranking, so the sort (not insertion) decides.
+        entries = [("beta", "Band A"), ("Alpha", "Band B"), ("Alpha", "Band A")]
+        def both():
+            return {"sets": [{"artist": a, "songs": [{"name": n, "artist": a}
+                                                     for n, aa in entries if aa == a]}
+                             for a in ("Band A", "Band B")]}
+        state = {"shows": {
+            "second": {"date": "2020-01-11", **both()},
+            "first": {"date": "2020-01-01", **both()},
+        }}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual(stats["longest_gaps"], [
+            {"song": "Alpha", "artist": "Band A", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 2},
+            {"song": "Alpha", "artist": "Band B", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 2},
+            {"song": "beta", "artist": "Band A", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 2},
+        ])
+
+    def test_longest_gaps_excludes_fewer_than_two_dated(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "dated1": {"date": "2020-01-01", **show("SoloDated", "MixedOneDated", "EligibleMixed")},
+            "dated2": {"date": "2020-01-11", **show("EligibleMixed")},
+            "dated-same-a": {"date": "2020-02-01", **show("TwoShowsSameDateOnly")},
+            "dated-same-b": {"date": "2020-02-01", **show("TwoShowsSameDateOnly")},
+            "undated1": show("UndatedTwice", "MixedOneDated", "EligibleMixed"),
+            "undated2": show("UndatedTwice"),
+        }}
+        stats = s.build_setlist_stats(state)
+        # Only EligibleMixed has >= 2 distinct dated hearing dates. Its undated
+        # occurrence is excluded from the gap math but still in "count"
+        # (distinct shows, as in droughts).
+        self.assertEqual(stats["longest_gaps"], [
+            {"song": "EligibleMixed", "artist": "A", "gap_days": 10,
+             "from_date": "2020-01-01", "to_date": "2020-01-11", "count": 3}])
+        by_name = {x["name"]: x for x in stats["songs"]}
+        for name in ("SoloDated", "UndatedTwice", "MixedOneDated", "TwoShowsSameDateOnly"):
+            self.assertIsNone(by_name[name]["max_gap_days"], name)
+        self.assertEqual(by_name["EligibleMixed"]["max_gap_days"], 10)
+        self.assertEqual(by_name["MixedOneDated"]["count"], 2)  # dated + undated shows
+
+    def test_longest_gaps_leap_year_exact_arithmetic(self):
+        def show(*names):
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "a": {"date": "2020-02-01", **show("AcrossFeb29")},
+            "b": {"date": "2020-02-29", **show("LeapSong")},
+            "c": {"date": "2020-03-01", **show("AcrossFeb29")},
+            "d": {"date": "2021-02-28", **show("LeapSong")},
+        }}
+        stats = s.build_setlist_stats(state)
+        # 2020-02-29 -> 2021-02-28 is exactly 365 days; 2020-02-01 -> 2020-03-01
+        # is exactly 29 days because February 2020 has 29 days.
+        self.assertEqual(stats["longest_gaps"], [
+            {"song": "LeapSong", "artist": "A", "gap_days": 365,
+             "from_date": "2020-02-29", "to_date": "2021-02-28", "count": 2},
+            {"song": "AcrossFeb29", "artist": "A", "gap_days": 29,
+             "from_date": "2020-02-01", "to_date": "2020-03-01", "count": 2},
+        ])
+        by_name = {x["name"]: x for x in stats["songs"]}
+        self.assertEqual(by_name["LeapSong"]["max_gap_days"], 365)
+
+    def test_longest_gaps_capped_at_20(self):
+        names = [f"Song{i:02d}" for i in range(25)]
+        def show():
+            return {"sets": [{"artist": "A", "songs": [{"name": n, "artist": "A"} for n in names]}]}
+        state = {"shows": {
+            "s0": {"date": "2020-01-01", **show()},
+            "s1": {"date": "2020-01-02", **show()},
+        }}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual(s.LONGEST_GAPS_LIMIT, 20)
+        self.assertEqual(len(stats["longest_gaps"]), 20)
+        self.assertEqual([g["song"] for g in stats["longest_gaps"]], names[:20])  # all tied: name order
+        self.assertTrue(all(g["gap_days"] == 1 and g["count"] == 2 for g in stats["longest_gaps"]))
+        self.assertTrue(all(g["from_date"] == "2020-01-01" and g["to_date"] == "2020-01-02"
+                            for g in stats["longest_gaps"]))
+
     def test_build_stats_covers_present_absent_and_same_artist(self):
         state = {"shows": {
             "s1": {"date": "2020-01-01", "sets": [{"artist": "Band", "songs": [
@@ -342,6 +484,8 @@ class Helpers(unittest.TestCase):
         for key in ("shows", "songs", "most_heard", "most_heard_by_artist", "rarest_witness", "totals"):
             self.assertIn(key, stats)
         self.assertIn("droughts", stats)  # additive top-level key; version stays 1
+        self.assertIn("longest_gaps", stats)  # additive top-level key; version stays 1
+        self.assertEqual(stats["longest_gaps"], [])  # both songs heard on a single date
         for key in ("shows_with_setlists", "distinct_songs", "song_plays"):
             self.assertIn(key, stats["totals"])
         self.assertIn("songs_heard_twice_plus", stats["totals"])
@@ -355,6 +499,8 @@ class Helpers(unittest.TestCase):
             self.assertIn("debut_show", song)
             self.assertIn("last_heard", song)  # additive per-song keys
             self.assertIn("last_show", song)
+            self.assertIn("max_gap_days", song)
+            self.assertIsNone(song["max_gap_days"])  # single distinct date: no gap
         one = {x["name"]: x for x in stats["songs"]}["One"]
         self.assertEqual({k: one[k] for k in sorted(old_song_keys)},
                          {"artist": "A", "count": 1, "dates": ["2020-01-01"], "first_heard": "2020-01-01",
