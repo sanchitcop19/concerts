@@ -1,0 +1,377 @@
+{
+  "anchorDate": "2026-12-13",
+  "generatedFrom": "data/concerts.csv",
+  "recentArtists": [
+    {
+      "date": "2026-12-13",
+      "name": "Angine de Poitrine"
+    },
+    {
+      "date": "2026-12-11",
+      "name": "The Pineapple Thief"
+    },
+    {
+      "date": "2026-12-09",
+      "name": "Born of Osiris"
+    },
+    {
+      "date": "2026-12-09",
+      "name": "Miss May I"
+    },
+    {
+      "date": "2026-12-09",
+      "name": "Convictions"
+    },
+    {
+      "date": "2026-12-09",
+      "name": "Downswing"
+    },
+    {
+      "date": "2026-12-06",
+      "name": "Candlelight Orchestra"
+    },
+    {
+      "date": "2026-11-21",
+      "name": "Cowboys & Aliens"
+    },
+    {
+      "date": "2026-11-19",
+      "name": "Oz Noy Trio"
+    },
+    {
+      "date": "2026-11-14",
+      "name": "Dueling Pianos"
+    },
+    {
+      "date": "2026-11-14",
+      "name": "Chipper Lowell Comedy & Magic"
+    },
+    {
+      "date": "2026-11-13",
+      "name": "Whiskey & Wolves"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Peter Pan Goes Wrong"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Geoffrey Asmus"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Kaseem Bentley"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Ben Feldman"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Sophia Garrow"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Scott Simpson"
+    },
+    {
+      "date": "2026-11-08",
+      "name": "Adam Strawbridge"
+    },
+    {
+      "date": "2026-11-07",
+      "name": "Drunk Theater"
+    },
+    {
+      "date": "2026-11-07",
+      "name": "Saturday Night Mic"
+    },
+    {
+      "date": "2026-11-06",
+      "name": "Periphery"
+    },
+    {
+      "date": "2026-11-06",
+      "name": "Ne Obliviscaris"
+    },
+    {
+      "date": "2026-11-06",
+      "name": "Greyhaven"
+    },
+    {
+      "date": "2026-11-06",
+      "name": "Ando San"
+    },
+    {
+      "date": "2026-10-23",
+      "name": "NOTD"
+    },
+    {
+      "date": "2026-10-20",
+      "name": "Late Night with Seth Meyers"
+    },
+    {
+      "date": "2026-10-18",
+      "name": "Stranger Things: The First Shadow"
+    },
+    {
+      "date": "2026-10-18",
+      "name": "Wanted"
+    }
+  ],
+  "topArtists": [
+    {
+      "count": 5,
+      "lastDate": "2024-01-18",
+      "name": "Cirque Du Soleil"
+    },
+    {
+      "count": 4,
+      "lastDate": "2025-12-12",
+      "name": "Daughtry"
+    },
+    {
+      "count": 4,
+      "lastDate": "2026-12-11",
+      "name": "The Pineapple Thief"
+    },
+    {
+      "count": 4,
+      "lastDate": "2026-03-29",
+      "name": "Whitechapel"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-09-01",
+      "name": "Avenged Sevenfold"
+    },
+    {
+      "count": 3,
+      "lastDate": "2024-05-12",
+      "name": "Can Can Culinary Cabaret"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-11-14",
+      "name": "Dueling Pianos"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-07-23",
+      "name": "Evanescence"
+    },
+    {
+      "count": 3,
+      "lastDate": "2024-10-10",
+      "name": "Gojira"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-12-12",
+      "name": "Hollywood Undead"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-05-10",
+      "name": "I DONT KNOW HOW BUT THEY FOUND ME"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-05-15",
+      "name": "Korn"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-09-24",
+      "name": "Linkin Park"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-12-12",
+      "name": "Mammoth (fka Mammoth WVH)"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-11-06",
+      "name": "Ne Obliviscaris"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-06-07",
+      "name": "Primus"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-05-09",
+      "name": "Puscifer"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-04-02",
+      "name": "Soen"
+    },
+    {
+      "count": 3,
+      "lastDate": "2026-07-23",
+      "name": "Spiritbox"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-09-14",
+      "name": "Steven Wilson"
+    },
+    {
+      "count": 3,
+      "lastDate": "2024-08-22",
+      "name": "The Aristocrats"
+    },
+    {
+      "count": 3,
+      "lastDate": "2025-05-15",
+      "name": "Three Days Grace"
+    },
+    {
+      "count": 3,
+      "lastDate": "2023-10-15",
+      "name": "Tool"
+    },
+    {
+      "count": 2,
+      "lastDate": "2023-10-26",
+      "name": "Alluvial"
+    },
+    {
+      "count": 2,
+      "lastDate": "2023-07-21",
+      "name": "Animals as Leaders"
+    }
+  ],
+  "topVenues": [
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 24,
+      "name": "Paramount Theatre"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 21,
+      "name": "Climate Pledge Arena, Seattle Center"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 17,
+      "name": "Moore Theatre"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 12,
+      "name": "El Corazón"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 12,
+      "name": "Neptune Theatre"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 8,
+      "name": "The Crocodile"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 8,
+      "name": "The Showbox"
+    },
+    {
+      "city": "Tacoma, Washington, United States",
+      "count": 7,
+      "name": "Tacoma Dome"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 7,
+      "name": "WAMU Theater, Lumen Field Event Center"
+    },
+    {
+      "city": "Auburn, Washington, United States",
+      "count": 7,
+      "name": "White River Amphitheatre"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 6,
+      "name": "Showbox SoDo"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 6,
+      "name": "The Hidden Hall"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 5,
+      "name": "5th Avenue Theatre"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 5,
+      "name": "Neumos"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 4,
+      "name": "Dimitriou's Jazz Alley"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 4,
+      "name": "Lumen Field"
+    },
+    {
+      "city": "Redmond, Washington, United States",
+      "count": 4,
+      "name": "Marymoor Park"
+    },
+    {
+      "city": "Kent, Washington, United States",
+      "count": 4,
+      "name": "accesso ShoWare Center"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 3,
+      "name": "Can Can"
+    },
+    {
+      "city": "Darien Center, New York, United States",
+      "count": 3,
+      "name": "Darien Lake Amphitheater, Six Flags Darien Lake"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 3,
+      "name": "McCaw Hall"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 3,
+      "name": "Substation"
+    },
+    {
+      "city": "George, Washington, United States",
+      "count": 3,
+      "name": "The Gorge Amphitheatre"
+    },
+    {
+      "city": "Everett, Washington, United States",
+      "count": 2,
+      "name": "Angel of the Winds Arena"
+    },
+    {
+      "city": "Seattle, Washington, United States",
+      "count": 2,
+      "name": "Baba Yaga"
+    }
+  ],
+  "totalShows": 330
+}
