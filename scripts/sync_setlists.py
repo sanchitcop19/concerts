@@ -82,7 +82,7 @@ def songs_from_setlist(sl):
     for st in (sl.get("sets") or {}).get("set", []) or []:
         for song in st.get("song", []) or []:
             name = (song.get("name") or "").strip()
-            if not name or song.get("tape"):
+            if not name or song.get("tape") or name.startswith("@"):
                 continue
             cover = (song.get("cover") or {}).get("name")
             out.append({"name": name, "artist": artist, **({"cover": cover} if cover else {})})
@@ -135,13 +135,20 @@ def build_setlist_stats(state, shows=None):
 
     Pure: no I/O, no API calls, and tolerant of missing/empty/malformed state.
     A song's "count" is the number of distinct shows it was heard at ("plays" counts
-    every occurrence, e.g. a reprise). Emitted shape:
-      shows: {show_key: {"date", "id" (URL slug, for the dashboard), "sets": [{"artist", "songs": [names]}]}}
-      songs: [{name, artist, count, plays, dates, first_heard}] sorted most-heard first
+    every occurrence, e.g. a reprise); there is deliberately no duplicate "show_count".
+    Pseudo-entries ("@Tape"/"@Info"-style names, or a truthy "tape" flag) are not songs
+    and are excluded from every count. Additive fields only — all pre-existing keys keep
+    their names and meanings, and "version" stays 1. Emitted shape:
+      shows: {show_key: {"date", "id" (URL slug, for the dashboard),
+                         "sets": [{"artist", "songs": [names]}], "debuts": [names first heard here, as played]}}
+      songs: [{name, artist, count, plays, dates, first_heard, debut_show: {key, date}}]
+             sorted most-heard first; "cover_artist" is present only when the cached song
+             carries cover info naming a different artist (see songs_from_setlist)
+      covers: the subset of songs with "cover_artist", most-heard first
       most_heard: top TOP_SONGS_LIMIT of songs
       most_heard_by_artist: {artist: {"count", "songs": [names tied at that artist's max]}}
       rarest_witness: songs heard at exactly 1 show, latest first, capped at RAREST_LIMIT
-      totals: {shows_with_setlists, distinct_songs, song_plays}
+      totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers}
     """
     state = state or {}
     dates_by_key = {}
@@ -156,6 +163,7 @@ def build_setlist_stats(state, shows=None):
     entries.sort(key=lambda x: (x[0], x[1]))  # chronological, so first-seen casing wins
 
     per_show, agg = {}, {}
+    debut_order, debut_seen = {}, {}
     for date_iso, key, entry in entries:
         sets_out = []
         for st in entry.get("sets") or []:
@@ -167,30 +175,67 @@ def build_setlist_stats(state, shows=None):
                 if not isinstance(song, dict):
                     continue
                 name = (song.get("name") or "").strip()
-                if not name:
+                if not name or song.get("tape") or name.startswith("@"):
                     continue
                 names.append(name)
                 artist = (song.get("artist") or set_artist).strip()
                 if not artist:
                     continue
-                rec = agg.setdefault(track_key({"artist": artist, "name": name}),
-                                      {"name": name, "artist": artist, "show_keys": set(),
-                                       "plays": 0, "dates": set()})
+                tk = track_key({"artist": artist, "name": name})
+                rec = agg.get(tk)
+                if rec is None:
+                    rec = agg[tk] = {"name": name, "artist": artist, "show_keys": set(),
+                                     "plays": 0, "dates": set(),
+                                     "first_key": key, "first_date": date_iso or None,
+                                     "first_dated_key": key if date_iso else None,
+                                     "first_dated_date": date_iso or None, "cover_artist": None}
+                elif date_iso and rec["first_dated_key"] is None:
+                    # Entries are chronological, so the first dated occurrence is the earliest dated one.
+                    rec["first_dated_key"], rec["first_dated_date"] = key, date_iso
                 rec["show_keys"].add(key)
                 rec["plays"] += 1
                 if date_iso:
                     rec["dates"].add(date_iso)
+                seen = debut_seen.setdefault(key, set())
+                if tk not in seen:
+                    seen.add(tk)
+                    debut_order.setdefault(key, []).append(tk)
+                cover = song.get("cover")
+                if isinstance(cover, dict):
+                    cover = cover.get("name")
+                if isinstance(cover, str) and not rec["cover_artist"]:
+                    cover = cover.strip()
+                    if cover and norm(cover) != norm(artist):
+                        rec["cover_artist"] = cover
             if names:
                 sets_out.append({"artist": set_artist, "songs": names})
         if sets_out:
             slug = key.rstrip("/").rsplit("/", 1)[-1] if isinstance(key, str) and "://" in key else None
-            per_show[key] = {"date": date_iso or None, "id": slug, "sets": sets_out}
+            per_show[key] = {"date": date_iso or None, "id": slug, "sets": sets_out, "debuts": []}
 
-    songs = [{"name": r["name"], "artist": r["artist"], "count": len(r["show_keys"]),
-              "plays": r["plays"], "dates": sorted(r["dates"]),
-              "first_heard": sorted(r["dates"])[0] if r["dates"] else None}
-             for r in agg.values()]
+    def debut_of(r):
+        if r["first_dated_key"] is not None:
+            return r["first_dated_key"], r["first_dated_date"]
+        return r["first_key"], r["first_date"]
+
+    songs, debut_key_by_tk = [], {}
+    for tk, r in agg.items():
+        debut_key, debut_date = debut_of(r)
+        debut_key_by_tk[tk] = debut_key
+        song = {"name": r["name"], "artist": r["artist"], "count": len(r["show_keys"]),
+                "plays": r["plays"], "dates": sorted(r["dates"]),
+                "first_heard": sorted(r["dates"])[0] if r["dates"] else None,
+                "debut_show": {"key": debut_key, "date": debut_date}}
+        if r["cover_artist"]:
+            song["cover_artist"] = r["cover_artist"]
+        songs.append(song)
     songs.sort(key=lambda x: (-x["count"], -x["plays"], x["name"].lower(), x["artist"].lower()))
+
+    for show_key, played in debut_order.items():
+        if show_key in per_show:
+            per_show[show_key]["debuts"] = [agg[tk]["name"] for tk in played
+                                            if debut_key_by_tk.get(tk) == show_key]
+    covers = [song for song in songs if "cover_artist" in song]
 
     by_artist = {}
     for song in songs:
@@ -204,11 +249,12 @@ def build_setlist_stats(state, shows=None):
     rarest = sorted((s for s in songs if s["count"] == 1),
                     key=lambda x: (x["first_heard"] or "", x["artist"].lower(), x["name"].lower()),
                     reverse=True)
-    return {"version": 1, "shows": per_show, "songs": songs,
+    return {"version": 1, "shows": per_show, "songs": songs, "covers": covers,
             "most_heard": songs[:TOP_SONGS_LIMIT], "most_heard_by_artist": most_by_artist,
             "rarest_witness": rarest[:RAREST_LIMIT],
             "totals": {"shows_with_setlists": len(per_show), "distinct_songs": len(songs),
-                       "song_plays": sum(s["plays"] for s in songs)}}
+                       "song_plays": sum(s["plays"] for s in songs),
+                       "distinct_covers": len(covers)}}
 
 
 # ---------- HTTP ----------
