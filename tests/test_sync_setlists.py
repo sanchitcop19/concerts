@@ -633,7 +633,109 @@ class Helpers(unittest.TestCase):
         self.assertEqual(one["last_show"], {"key": "k", "date": "2020-01-01"})
         # Derived views still expose the old fields through the same song dicts.
         self.assertEqual(stats["most_heard"][0]["first_heard"], "2020-01-01")
-        self.assertEqual(stats["rarest_witness"][0]["name"], "Two")
+        # Same-date one-offs: song/artist ascending (was descending under the old reverse sort).
+        self.assertEqual(stats["rarest_witness"][0]["name"], "One")
+
+    def test_stats_key_merges_and_distinctions(self):
+        # Feat segments merge (parenthetical, bare, bracketed) with the bare title.
+        bare = s.stats_key("Artist", "Song")
+        for variant in ("Song (feat. Guest)", "Song feat. Guest", "Song featuring Guest",
+                        "Song (featuring Guest)", "Song ft. Guest", "Song [feat. Guest]"):
+            self.assertEqual(s.stats_key("Artist", variant), bare, variant)
+        # Leading "the " and & padding merge for artists (and & in titles).
+        self.assertEqual(s.stats_key("The Artist", "Song"), s.stats_key("Artist", "Song"))
+        self.assertEqual(s.stats_key("A&B", "Song"), s.stats_key("A & B", "Song"))
+        self.assertEqual(s.stats_key("Artist", "A&B"), s.stats_key("Artist", "A & B"))
+        # Distinguishing parentheticals are preserved: Part/Pt and Acoustic/Live differ.
+        self.assertNotEqual(s.stats_key("Artist", "Song (Part 1)"), s.stats_key("Artist", "Song (Part 2)"))
+        self.assertNotEqual(s.stats_key("Artist", "Song (Part 2)"), s.stats_key("Artist", "Song (Pt. 2)"))
+        self.assertNotEqual(s.stats_key("Artist", "Song (Acoustic)"), s.stats_key("Artist", "Song (Live)"))
+        self.assertNotEqual(s.stats_key("Artist", "Song (Acoustic)"), bare)
+        # The ligature mapping achieves Æ/AE convergence (NFKD alone does not).
+        self.assertEqual(s.stats_key("Æther", "Song"), s.stats_key("AEther", "Song"))
+        self.assertEqual(s.stats_key("Artist", "Æon"), s.stats_key("Artist", "AEon"))
+        # track_key/norm (Spotify matching) is deliberately unchanged by all of this.
+        self.assertNotEqual(s.track_key({"artist": "A&B", "name": "X"}),
+                            s.track_key({"artist": "A & B", "name": "X"}))
+
+    def test_build_stats_identity_merges_parts_feats_and_artist_groups(self):
+        def entry(*songs):
+            return {"sets": [{"artist": "ignored", "songs": [
+                {"name": n, "artist": a} for n, a in songs]}]}
+        state = {"shows": {
+            "s1": {"date": "2020-01-01", **entry(
+                ("Alpha (Part 1)", "The Band"), ("Beta (feat. Guest)", "Band"),
+                ("Gamma (Acoustic)", "A&B"))},
+            "s2": {"date": "2021-01-01", **entry(
+                ("Alpha (Part 2)", "Band"), ("Beta feat. Guest", "THE BAND"),
+                ("Gamma (Live)", "A & B"))},
+            "s3": {"date": "2022-01-01", **entry(
+                ("Beta", "band"), ("Alpha (Part 1)", "Band"))},
+        }}
+        stats = s.build_setlist_stats(state)
+        by_name = {x["name"]: x for x in stats["songs"]}
+        self.assertEqual(sorted(by_name), ["Alpha (Part 1)", "Alpha (Part 2)", "Beta (feat. Guest)",
+                                           "Gamma (Acoustic)", "Gamma (Live)"])
+        self.assertEqual(by_name["Alpha (Part 1)"]["count"], 2)
+        self.assertEqual(by_name["Alpha (Part 2)"]["count"], 1)  # Part 2 is a different song
+        self.assertEqual(by_name["Beta (feat. Guest)"]["count"], 3)  # all feat/bare forms merged
+        self.assertEqual(stats["totals"]["distinct_songs"], 5)
+        # Grouped by stats-norm artist (The Band == Band, A&B == A & B), first-seen display.
+        self.assertEqual(set(stats["most_heard_by_artist"]), {"The Band", "A&B"})
+        self.assertEqual(stats["most_heard_by_artist"]["The Band"],
+                         {"count": 3, "songs": ["Beta (feat. Guest)"]})
+        self.assertEqual(stats["most_heard_by_artist"]["A&B"],
+                         {"count": 1, "songs": ["Gamma (Acoustic)", "Gamma (Live)"]})
+
+    def test_rarest_witness_same_date_tiebreak_ascending(self):
+        def entry(*songs):
+            return {"sets": [{"artist": "x", "songs": [
+                {"name": n, "artist": a} for n, a in songs]}]}
+        state = {"shows": {
+            "old": {"date": "2019-01-01", **entry(("OldOne", "Band B"))},
+            "same": {"date": "2020-01-01", **entry(
+                ("Beta", "Band B"), ("Alpha", "Band B"), ("Alpha", "Band A"))},
+        }}
+        stats = s.build_setlist_stats(state)
+        # Latest first_heard first; same-date ties by song, then artist, ascending.
+        self.assertEqual([(x["name"], x["artist"]) for x in stats["rarest_witness"]],
+                         [("Alpha", "Band A"), ("Alpha", "Band B"), ("Beta", "Band B"),
+                          ("OldOne", "Band B")])
+
+    def test_build_stats_debut_raw_name_and_dated_casing_preference(self):
+        state = {"shows": {
+            "undated": {"sets": [{"artist": "upper artist", "songs": [
+                {"name": "lowercase title (feat. Guest)", "artist": "upper artist"},
+                {"name": "only undated", "artist": "upper artist"}]}]},
+            "dated": {"date": "2020-01-01", "sets": [{"artist": "Upper Artist", "songs": [
+                {"name": "Lowercase Title feat. Guest", "artist": "Upper Artist"}]}]},
+        }}
+        stats = s.build_setlist_stats(state)
+        song = {x["name"]: x for x in stats["songs"]}["Lowercase Title feat. Guest"]
+        # Canonical casing prefers the first dated occurrence, not the undated-first one.
+        self.assertEqual(song["artist"], "Upper Artist")
+        self.assertEqual(song["debut_show"], {"key": "dated", "date": "2020-01-01"})
+        # Per-show debuts use the raw name as played at the debut show.
+        self.assertEqual(stats["shows"]["dated"]["debuts"], ["Lowercase Title feat. Guest"])
+        self.assertEqual(stats["shows"]["undated"]["debuts"], ["only undated"])
+        self.assertEqual(stats["most_heard_by_artist"], {"Upper Artist": {
+            "count": 2, "songs": ["Lowercase Title feat. Guest"]}})
+
+    def test_build_stats_distinct_covers_counts_title_cover_pairs(self):
+        state = {"shows": {
+            "s1": {"date": "2020-01-01", "sets": [{"artist": "Band1", "songs": [
+                {"name": "Wonderwall", "artist": "Band1", "cover": "Oasis"},
+                {"name": "OtherCover", "artist": "Band1", "cover": "The Beatles"}]}]},
+            "s2": {"date": "2021-01-01", "sets": [{"artist": "Band2", "songs": [
+                {"name": "Wonderwall", "artist": "Band2", "cover": "Oasis"}]}]},
+            "s3": {"date": "2022-01-01", "sets": [{"artist": "Band1", "songs": [
+                {"name": "Wonderwall", "artist": "Band1", "cover": "Oasis"}]}]},
+        }}
+        stats = s.build_setlist_stats(state)
+        self.assertEqual([(x["name"], x["artist"]) for x in stats["covers"]],
+                         [("Wonderwall", "Band1"), ("OtherCover", "Band1"), ("Wonderwall", "Band2")])
+        # Same (title, cover artist) performed by two artists counts once.
+        self.assertEqual(stats["totals"]["distinct_covers"], 2)
 
     def test_load_shows_only_past_sorted_ascending(self):
         shows = s.load_shows(os.path.join(os.path.dirname(__file__), "..", "data", "concerts.csv"))

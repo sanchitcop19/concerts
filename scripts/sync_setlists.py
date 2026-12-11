@@ -163,6 +163,46 @@ def _iso_date(value):
     except ValueError:
         return None
 
+# Stats-only identity (build_setlist_stats aggregation). Deliberately separate
+# from track_key/norm, which Spotify matching (pick_track) keeps using unchanged.
+_STATS_TRANSLATE = str.maketrans({
+    "Æ": "AE", "æ": "ae", "Œ": "OE", "œ": "oe", "ß": "ss", "ẞ": "SS",
+    "Ø": "O", "ø": "o", "Ð": "D", "ð": "d", "Þ": "Th", "þ": "th",
+    "Ł": "L", "ł": "l", "Đ": "D", "đ": "d",
+})
+
+def _stats_base(s):
+    if not isinstance(s, str):
+        return ""
+    s = s.translate(_STATS_TRANSLATE)  # ligatures NFKD does not decompose (Æ -> AE)
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return s.replace("&", " and ")  # pad & first, so "A&B" == "A & B" == "a and b"
+
+def _stats_title_norm(name):
+    """Stats title identity: feat segments removed, every other token preserved.
+
+    Parenthetical/bracketed feat segments ("Song (feat. B)") and bare ones
+    ("Song feat. B", removed up to the next '(' or '[' or end of title) are
+    dropped, so they converge with the bare title. All other parenthetical,
+    bracketed and dash-suffix content is preserved as tokens — "(Part 1)" vs
+    "(Part 2)" and "(Acoustic)" vs "(Live)" are distinct songs.
+    """
+    s = _stats_base(name)
+    s = re.sub(r"[\(\[]\s*(?:featuring|feat\.?|ft\.?)\b[^)\]]*[\)\]]", " ", s)
+    s = re.sub(r"\b(?:featuring|feat\.?|ft\.?)\b[^\(\[]*", " ", s)
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+def _stats_artist_norm(artist):
+    """Stats artist identity: ascii-folded tokens, & padded, leading 'the ' stripped."""
+    tokens = re.sub(r"[^a-z0-9]+", " ", _stats_base(artist)).split()
+    if len(tokens) > 1 and tokens[0] == "the":
+        tokens = tokens[1:]
+    return " ".join(tokens)
+
+def stats_key(artist, name):
+    """Aggregation key for build_setlist_stats only; track_key is unchanged for Spotify."""
+    return f"{_stats_artist_norm(artist)}|{_stats_title_norm(name)}"
+
 def show_uris(entry, tracks):
     return [tracks[track_key(s)] for st in entry.get("sets", []) for s in st.get("songs", [])
             if tracks.get(track_key(s))]
@@ -195,6 +235,21 @@ def build_setlist_stats(state, shows=None):
     first_heard/last_heard, debut and last are derived only from valid ISO dates.
     Entries sort chronologically for dated entries, undated first. Additive fields
     only — all pre-existing keys keep their names and meanings, and "version" stays 1.
+    Aggregation identity is stats-specific (stats_key; track_key/norm and hence
+    Spotify matching are unchanged): names/artists are ascii-folded (NFKD, plus
+    ligature mapping such as Æ->AE that NFKD alone misses), "&" is padded to
+    " and " before tokenising ("A&B" == "A & B"), a leading "the " is stripped
+    from the artist, and feat segments are removed from titles — parenthetical/
+    bracketed ("Song (feat. B)") and bare ("Song feat. B", up to the next "(" or
+    "[" or end of title) — so those forms converge with the bare title. Every
+    other token is preserved, including other parenthetical/bracketed and
+    dash-suffix content: "(Part 1)" vs "(Part 2)" and "(Acoustic)" vs "(Live)"
+    are distinct songs ("Pt." is not rewritten to "part"). NOTE: this changes
+    aggregation semantics under version=1 (some variants now merge, some now
+    split relative to track_key); the emitted shape is unchanged. Display
+    name/artist casing prefers the first dated occurrence when one exists
+    (undated entries sort first but do not set canonical casing); per-show
+    "debuts" use the raw name as played at the debut show.
     Emitted shape:
       shows: {show_key: {"date", "id" (URL slug, for the dashboard),
                          "sets": [{"artist", "songs": [names]}], "debuts": [names first heard here, as played]}}
@@ -211,7 +266,10 @@ def build_setlist_stats(state, shows=None):
       covers: the subset of songs with "cover_artist", most-heard first
       most_heard: top TOP_SONGS_LIMIT of songs
       most_heard_by_artist: {artist: {"count", "songs": [names tied at that artist's max]}}
-      rarest_witness: songs heard at exactly 1 show, latest first, capped at RAREST_LIMIT
+             grouped by stats-norm artist, keyed by its first-seen display casing
+             (first dated occurrence's casing when one exists, else first seen)
+      rarest_witness: songs heard at exactly 1 show, latest first_heard first, then
+             song name, then artist (both ascending), capped at RAREST_LIMIT
       droughts: songs heard at >= 2 distinct shows with a dated last occurrence, longest
              drought first (then song name, then artist), capped at DROUGHTS_LIMIT; each
              entry is {song, artist, last_heard, days_since, count}. "days_since" is
@@ -238,7 +296,9 @@ def build_setlist_stats(state, shows=None):
              gap wins (first maximum in chronological order). Derived solely from the
              input dates — never the wall clock — so output is deterministic.
       totals: {shows_with_setlists, distinct_songs, song_plays, distinct_covers,
-               songs_heard_twice_plus}
+               songs_heard_twice_plus}; distinct_covers counts distinct
+              (stats title, stats cover-artist) pairs, so the same cover
+              performed by different artists counts once
     """
     if not isinstance(state, dict):
         state = {}
@@ -297,6 +357,7 @@ def build_setlist_stats(state, shows=None):
 
     per_show, agg = {}, {}
     debut_order, debut_seen = {}, {}
+    artist_display = {}  # stats artist norm -> (display casing, seen dated?)
     for date_iso, key, entry in entries:
         sets_out = []
         raw_sets = entry.get("sets")
@@ -329,10 +390,17 @@ def build_setlist_stats(state, shows=None):
                 if not artist:
                     continue  # no usable artist anywhere: skip from per-show too (consistent)
                 names.append(name)
-                tk = track_key({"artist": artist, "name": name})
+                tk = stats_key(artist, name)
+                anorm = _stats_artist_norm(artist)
+                display = artist_display.get(anorm)
+                if display is None:
+                    artist_display[anorm] = (artist, bool(date_iso))
+                elif not display[1] and date_iso:
+                    artist_display[anorm] = (artist, True)  # prefer first dated casing
                 rec = agg.get(tk)
                 if rec is None:
-                    rec = agg[tk] = {"name": name, "artist": artist, "show_keys": set(),
+                    rec = agg[tk] = {"name": name, "artist": artist, "debut_name": name,
+                                     "show_keys": set(),
                                      "plays": 0, "dates": set(),
                                      "first_key": key, "first_date": date_iso or None,
                                      "first_dated_key": key if date_iso else None,
@@ -342,7 +410,10 @@ def build_setlist_stats(state, shows=None):
                                      "last_dated_date": date_iso or None, "cover_artist": None}
                 elif date_iso and rec["first_dated_key"] is None:
                     # Entries are chronological, so the first dated occurrence is the earliest dated one.
+                    # Undated entries sort first, so adopt this occurrence's casing/raw name
+                    # as canonical and as the name as played at the (dated) debut.
                     rec["first_dated_key"], rec["first_dated_date"] = key, date_iso
+                    rec["name"], rec["artist"], rec["debut_name"] = name, artist, name
                 rec["last_key"], rec["last_date"] = key, date_iso or None
                 if date_iso:
                     # Chronological order: each dated occurrence supersedes the previous,
@@ -361,7 +432,7 @@ def build_setlist_stats(state, shows=None):
                     cover = cover.get("name")
                 if isinstance(cover, str) and not rec["cover_artist"]:
                     cover = cover.strip()
-                    if cover and norm(cover) != norm(artist):
+                    if cover and _stats_artist_norm(cover) != _stats_artist_norm(artist):
                         rec["cover_artist"] = cover
             if names:
                 sets_out.append({"artist": set_artist, "songs": names})
@@ -411,22 +482,27 @@ def build_setlist_stats(state, shows=None):
 
     for show_key, played in debut_order.items():
         if show_key in per_show:
-            per_show[show_key]["debuts"] = [agg[tk]["name"] for tk in played
+            # Raw name as played at the debut show (tracked per occurrence), not
+            # necessarily the canonical aggregate name.
+            per_show[show_key]["debuts"] = [agg[tk].get("debut_name", agg[tk]["name"]) for tk in played
                                             if debut_key_by_tk.get(tk) == show_key]
     covers = [song for song in songs if "cover_artist" in song]
 
     by_artist = {}
     for song in songs:
-        by_artist.setdefault(song["artist"], []).append(song)
+        by_artist.setdefault(_stats_artist_norm(song["artist"]), []).append(song)
     most_by_artist = {}
-    for artist in sorted(by_artist, key=str.lower):
-        best = max(s["count"] for s in by_artist[artist])
-        most_by_artist[artist] = {"count": best,
-                                  "songs": [s["name"] for s in by_artist[artist] if s["count"] == best]}
+    for anorm in sorted(by_artist, key=lambda k: artist_display.get(k, (by_artist[k][0]["artist"],))[0].lower()):
+        display_artist = artist_display.get(anorm, (by_artist[anorm][0]["artist"],))[0]
+        best = max(s["count"] for s in by_artist[anorm])
+        most_by_artist[display_artist] = {"count": best,
+                                          "songs": [s["name"] for s in by_artist[anorm] if s["count"] == best]}
 
-    rarest = sorted((s for s in songs if s["count"] == 1),
-                    key=lambda x: (x["first_heard"] or "", x["artist"].lower(), x["name"].lower()),
-                    reverse=True)
+    # Latest first_heard first; within the same date, song then artist ascending.
+    # Separate stable sorts so the date reversal does not reverse the tie-breaks.
+    rarest = [s for s in songs if s["count"] == 1]
+    rarest.sort(key=lambda x: (x["name"].lower(), x["artist"].lower()))
+    rarest.sort(key=lambda x: (x["first_heard"] or ""), reverse=True)
     # Droughts: >= 2 distinct shows and a dated last occurrence (undated songs are
     # excluded — no honest days_since). Longest drought first; ties broken by song
     # name, then artist (both case-insensitive, matching the `songs` sort above).
@@ -462,7 +538,9 @@ def build_setlist_stats(state, shows=None):
             "longest_gaps": longest_gaps,
             "totals": {"shows_with_setlists": len(per_show), "distinct_songs": len(songs),
                        "song_plays": sum(s["plays"] for s in songs),
-                       "distinct_covers": len(covers),
+                       # Distinct (stats title, stats cover-artist) pairs: the same
+                       # cover performed by two artists counts once.
+                       "distinct_covers": len({stats_key(c["cover_artist"], c["name"]) for c in covers}),
                        "songs_heard_twice_plus": sum(1 for s in songs if s["count"] >= 2)}}
 
 
