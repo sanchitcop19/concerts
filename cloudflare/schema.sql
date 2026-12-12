@@ -67,7 +67,19 @@ CREATE TABLE IF NOT EXISTS spotify_tokens (
   expires_at INTEGER NOT NULL DEFAULT 0,
   top_artists TEXT NOT NULL DEFAULT '[]',
   top_genres TEXT NOT NULL DEFAULT '[]',
+  scopes TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
+);
+
+-- Spotify "setlist playlist" created for a concert (one per user+concert, reused).
+CREATE TABLE IF NOT EXISTS setlist_playlists (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  concert_id TEXT NOT NULL REFERENCES concerts(id) ON DELETE CASCADE,
+  spotify_playlist_id TEXT NOT NULL,
+  playlist_url TEXT NOT NULL,
+  song_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, concert_id)
 );
 
 -- 6-hour cache of each user's recommendation payload (seeds+cities keyed),

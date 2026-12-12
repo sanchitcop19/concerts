@@ -24,6 +24,9 @@
 //   GET             /api/spotify/connect|callback  link Spotify (top artists feed recommendations)
 //   GET|DELETE      /api/spotify/status            connection state / disconnect
 //   GET             /api/recommendations?refresh=1 taste profile + scored upcoming shows (6h cache)
+//   POST            /api/concerts/:id/setlist-playlist
+//                                                    build a Spotify playlist from that show's
+//                                                    setlist.fm setlist (created once, then reused)
 //
 // Secrets (wrangler secret put): TICKETMASTER_API_KEY, SONGKICK_API_KEY,
 // SETLISTFM_API_KEY, RESEND_API_KEY + MAIL_FROM (optional, password-reset email).
@@ -259,7 +262,9 @@ const q = {
   calUpdSync: "UPDATE calendar_connections SET last_synced_at = ?, last_status = ?, last_counts = ?, updated_at = ? WHERE id = ?",
   updateDisplayName: "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
   spotGet: "SELECT * FROM spotify_tokens WHERE user_id = ?",
-  spotPut: "INSERT INTO spotify_tokens (user_id,spotify_user_id,display_name,access_token_enc,refresh_token_enc,expires_at,top_artists,top_genres,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET spotify_user_id = excluded.spotify_user_id, display_name = excluded.display_name, access_token_enc = excluded.access_token_enc, refresh_token_enc = excluded.refresh_token_enc, expires_at = excluded.expires_at, top_artists = excluded.top_artists, top_genres = excluded.top_genres, updated_at = excluded.updated_at",
+  spotPut: "INSERT INTO spotify_tokens (user_id,spotify_user_id,display_name,access_token_enc,refresh_token_enc,expires_at,top_artists,top_genres,scopes,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET spotify_user_id = excluded.spotify_user_id, display_name = excluded.display_name, access_token_enc = excluded.access_token_enc, refresh_token_enc = excluded.refresh_token_enc, expires_at = excluded.expires_at, top_artists = excluded.top_artists, top_genres = excluded.top_genres, scopes = excluded.scopes, updated_at = excluded.updated_at",
+  setlistGet: "SELECT * FROM setlist_playlists WHERE user_id = ? AND concert_id = ?",
+  setlistPut: "INSERT INTO setlist_playlists (user_id,concert_id,spotify_playlist_id,playlist_url,song_count,created_at) VALUES (?,?,?,?,?,?)",
   spotDel: "DELETE FROM spotify_tokens WHERE user_id = ?",
   recGet: "SELECT payload FROM recommendations_cache WHERE user_id = ? AND cache_key = ? AND expires_at > ?",
   recPut: "INSERT INTO recommendations_cache (user_id,cache_key,payload,expires_at,created_at) VALUES (?,?,?,?,?) ON CONFLICT(user_id,cache_key) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at, created_at = excluded.created_at",
@@ -573,7 +578,7 @@ async function loadSpotify(env, userId) {
   if (!accessEnc) return stored;
   const refreshEnc = tokens.refresh_token ? await encryptText(env, tokens.refresh_token) : row.refresh_token_enc;
   await run(env.DB, q.spotPut, userId, row.spotify_user_id, row.display_name, accessEnc, refreshEnc,
-    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || stored.artists), JSON.stringify(top?.genres || stored.genres), now());
+    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || stored.artists), JSON.stringify(top?.genres || stored.genres), tokens.scope || row.scopes || "", now());
   return top ? { displayName: stored.displayName, ...top, connected: true } : stored;
 }
 async function handleSpotifyStart(request, env) {
@@ -583,7 +588,7 @@ async function handleSpotifyStart(request, env) {
   const state = randomToken(24);
   const p = new URLSearchParams({
     client_id: env.SPOTIFY_CLIENT_ID, response_type: "code", redirect_uri: spotifyRedirectUri(request),
-    scope: "user-top-read user-read-email", state,
+    scope: "user-top-read user-read-email playlist-modify-private", state,
   });
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   return new Response(null, {
@@ -614,7 +619,7 @@ async function handleSpotifyCallback(request, env) {
   const refreshEnc = tokens.refresh_token ? await encryptText(env, tokens.refresh_token) : "";
   if (!accessEnc) return err(request, env, 503, "Spotify connect needs FEED_ENCRYPTION_KEY configured on the server.");
   await run(env.DB, q.spotPut, user.id, me.id || "", me.display_name || "", accessEnc, refreshEnc || "",
-    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || []), JSON.stringify(top?.genres || []), now());
+    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || []), JSON.stringify(top?.genres || []), tokens.scope || "", now());
   const dest = `${(env.APP_BASE_URL || new URL(request.url).origin).replace(/\/$/, "")}/`;
   return new Response(null, {
     status: 302,
@@ -722,6 +727,134 @@ async function handleRecommendations(request, env, user, url) {
   const payload = { taste: tasteOut, recommendations, configured };
   await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify(payload), now() + 6 * 3600_000, now()).catch(() => {});
   return respond(request, env, payload);
+}
+
+// ---------- on-demand setlist playlists (setlist.fm → matches → your Spotify) ----------
+const normText = s => String(s || "").toLowerCase().replace(/\(.*?\)|\[.*?\]/g, " ").replace(/\s-\s.*$/, " ").replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+function songsFromSetlist(sl) {
+  const out = [], artist = sl.get?.artist?.name || sl.artist?.name || "";
+  for (const st of (sl.sets?.set || [])) {
+    for (const song of st.song || []) {
+      const name = (song.name || "").trim();
+      if (!name || song.tape) continue;
+      out.push({ name, artist });
+    }
+  }
+  return out;
+}
+function pickSpotifyTrack(items, songName, artistName) {
+  const wantName = normText(songName), wantArtist = normText(artistName);
+  const itemsArr = items || [];
+  const exact = itemsArr.find(t => normText(t.name) === wantName && (t.artists || []).some(a => normText(a.name) === wantArtist));
+  if (exact) return exact.uri;
+  const titleOnly = itemsArr.find(t => normText(t.name) === wantName);
+  if (titleOnly) return titleOnly.uri;
+  const artistOnly = itemsArr.find(t => (t.artists || []).some(a => normText(a.name) === wantArtist));
+  return (artistOnly || itemsArr[0])?.uri || null;
+}
+async function ensureSpotifyAccess(env, row) {
+  if (row.expires_at > now() + 60_000 && row.access_token_enc) {
+    const a = await decryptText(env, row.access_token_enc);
+    if (a) return a;
+  }
+  if (!spotifyConfigured(env)) return null;
+  const refresh = row.refresh_token_enc ? await decryptText(env, row.refresh_token_enc) : null;
+  if (!refresh) return null;
+  const tokens = await spotifyTokenRequest(env, { grant_type: "refresh_token", refresh_token: refresh });
+  if (!tokens?.access_token) return null;
+  const accessEnc = await encryptText(env, tokens.access_token);
+  if (!accessEnc) return null;
+  const refreshEnc = tokens.refresh_token ? await encryptText(env, tokens.refresh_token) : row.refresh_token_enc;
+  await run(env.DB, q.spotPut, row.user_id, row.spotify_user_id, row.display_name, accessEnc, refreshEnc,
+    now() + (tokens.expires_in || 3600) * 1000, row.top_artists, row.top_genres, tokens.scope || row.scopes || "", now());
+  return tokens.access_token;
+}
+async function handleCreateSetlistPlaylist(request, env, user, concertId) {
+  const concertRow = await first(env.DB, q.concertById, concertId, user.id);
+  if (!concertRow) return err(request, env, 404, "No such concert.");
+  const concert = rowToConcert(concertRow);
+  if (concert.status !== "past" && concert.date >= todayKey()) return err(request, env, 400, "Setlists get posted after the show — this one hasn’t happened yet.");
+  const existing = await first(env.DB, q.setlistGet, user.id, concert.id);
+  if (existing) {
+    return respond(request, env, {
+      playlistId: existing.spotify_playlist_id, playlistUrl: existing.playlist_url,
+      songCount: existing.song_count, reused: true,
+    });
+  }
+  const spotRow = await first(env.DB, q.spotGet, user.id);
+  if (!spotRow) return respond(request, env, { error: "Connect Spotify first (top of the page), then tap Setlist again.", code: "spotify_not_connected" }, 409);
+  if (spotRow.scopes && !spotRow.scopes.includes("playlist-modify-private")) {
+    return respond(request, env, { error: "Reconnect Spotify to allow creating setlist playlists.", code: "spotify_reconnect_needed" }, 409);
+  }
+  if (!env.SETLISTFM_API_KEY) return err(request, env, 503, "Setlist lookup isn’t configured on the server yet (SETLISTFM_API_KEY missing).");
+  const access = await ensureSpotifyAccess(env, spotRow);
+  if (!access) return respond(request, env, { error: "Your Spotify connection expired — reconnect Spotify.", code: "spotify_reconnect_needed" }, 409);
+
+  const bands = concert.bands?.length ? concert.bands : (concert.title ? [concert.title] : []);
+  const songsAll = [], bandsFound = [];
+  for (const band of bands) {
+    const p = new URLSearchParams({ artistName: band, date: dmyOf(concert.date) });
+    const r = await fetch(`https://api.setlist.fm/rest/1.0/search/setlists?${p}`, {
+      headers: { "x-api-key": env.SETLISTFM_API_KEY, Accept: "application/json" },
+    }).catch(() => null);
+    if (!r) continue;
+    if (r.status === 401 || r.status === 403) return err(request, env, 502, "setlist.fm rejected the server’s API key.");
+    if (!r.ok) continue;
+    const j = await r.json().catch(() => ({}));
+    const cands = (j.setlist || []).filter(sl => !sl.eventDate || sl.eventDate === dmyOf(concert.date));
+    const exact = cands.filter(sl => normText(sl.artist?.name) === normText(band));
+    const pool = exact.length ? exact : cands;
+    let best = null, bestSongs = [];
+    for (const sl of pool) {
+      const songs = songsFromSetlist(sl);
+      if (songs.length > bestSongs.length) { best = sl; bestSongs = songs; }
+    }
+    if (best && bestSongs.length) { bandsFound.push(band); songsAll.push(...bestSongs); }
+  }
+  if (!bandsFound.length) return err(request, env, 404, "No setlist posted for this show on setlist.fm yet.");
+
+  const toSearch = songsAll.slice(0, 60);
+  const uris = [];
+  for (const song of toSearch) {
+    const p = new URLSearchParams({ q: `track:${song.name} artist:${song.artist}`, type: "track", limit: "5" });
+    const r = await fetch(`https://api.spotify.com/v1/search?${p}`, { headers: { Authorization: `Bearer ${access}` } }).catch(() => null);
+    if (!r?.ok) continue;
+    const j = await r.json().catch(() => ({}));
+    const uri = pickSpotifyTrack(j.tracks?.items || [], song.name, song.artist);
+    if (uri) uris.push(uri);
+  }
+  if (!uris.length) return err(request, env, 422, "Found the setlist, but couldn’t match its songs on Spotify.");
+
+  const title = concert.title && !bands.includes(concert.title) ? concert.title : bands.join(" / ");
+  let plName = `${concert.date} · ${title}${concert.venue ? ` @ ${concert.venue}` : ""}`;
+  if (plName.length > 100) plName = plName.slice(0, 99) + "…";
+  const created = await fetch("https://api.spotify.com/v1/me/playlists", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${access}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: plName, public: false,
+      description: `Setlist for ${title}${concert.venue ? ` @ ${concert.venue}` : ""} (${concert.date}), via Stubs + setlist.fm.`,
+    }),
+  }).catch(() => null);
+  if (created?.status === 403) return respond(request, env, { error: "Spotify wouldn’t create a playlist — reconnect Spotify to allow it.", code: "spotify_reconnect_needed" }, 409);
+  if (!created?.ok) return err(request, env, 502, "Spotify wouldn’t create the playlist.");
+  const playlist = await created.json().catch(() => ({}));
+  if (!playlist.id) return err(request, env, 502, "Spotify wouldn’t create the playlist.");
+  for (let i = 0; i < uris.length; i += 100) {
+    const addRes = await fetch(`https://api.spotify.com/v1/playlists/${playlist.id}/tracks`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ uris: uris.slice(i, i + 100) }),
+    }).catch(() => null);
+    if (!addRes?.ok) return err(request, env, 502, "Playlist created, but adding songs failed — tap Setlist again to retry.");
+  }
+  const playlistUrl = `https://open.spotify.com/playlist/${playlist.id}`;
+  await run(env.DB, q.setlistPut, user.id, concert.id, playlist.id, playlistUrl, uris.length, now()).catch(() => {});
+  return respond(request, env, {
+    playlistId: playlist.id, playlistUrl, songCount: uris.length,
+    searched: toSearch.length, bandsFound, reused: false,
+    ...(songsAll.length > toSearch.length ? { note: `Matched the first ${toSearch.length} of ${songsAll.length} songs.` } : {}),
+  });
 }
 
 // ---------- route handlers ----------
@@ -1106,7 +1239,11 @@ export default {
         const row = await first(env.DB, q.spotGet, user.id);
         let artists = [];
         try { artists = (JSON.parse(row?.top_artists || "[]") || []).map(a => a.name).filter(Boolean); } catch (e) { artists = []; }
-        return respond(request, env, { configured: spotifyConfigured(env), connected: !!row, displayName: row?.display_name || "", topArtists: artists });
+        const scopes = row?.scopes || "";
+        return respond(request, env, {
+          configured: spotifyConfigured(env), connected: !!row, displayName: row?.display_name || "", topArtists: artists,
+          canCreatePlaylists: !row ? false : scopes ? scopes.includes("playlist-modify-private") : null,
+        });
       }
       if (path === "/api/spotify" && method === "DELETE") { await run(env.DB, q.spotDel, user.id); return respond(request, env, { ok: true }); }
       if (path === "/api/calendar" && method === "GET") return handleCalendarStatus(request, env, user);
@@ -1159,6 +1296,8 @@ export default {
         const mine = await listUserConcerts(env.DB, user.id);
         return respond(request, env, concertsToCsv(mine), 200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="stubs-concerts.csv"' });
       }
+      const setlistMatch = path.match(/^\/api\/concerts\/([^/]+)\/setlist-playlist$/);
+      if (setlistMatch && method === "POST") return handleCreateSetlistPlaylist(request, env, user, decodeURIComponent(setlistMatch[1]));
       const concertMatch = path.match(/^\/api\/concerts\/([^/]+)$/);
       if (concertMatch && method === "PUT") {
         const id = decodeURIComponent(concertMatch[1]);
@@ -1203,4 +1342,4 @@ export default {
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack };

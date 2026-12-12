@@ -161,6 +161,7 @@
     </div>
 
     <h2>Your concerts</h2>
+    <p class="msg" id="listMsg"></p>
     <div id="list"><p class="sub">Loading…</p></div>
     <button id="moreBtn" class="hidden" type="button" style="margin-top:12px">Show more</button>
 
@@ -351,6 +352,7 @@ function renderList() {
       </div>
       <span class="badge">${esc(c.source || "")}</span>
       ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}
+      ${c.date < TODAY ? `<button type="button" data-setlist="${c.id}">Setlist</button>` : ""}
       <button type="button" class="del" data-del="${c.id}" aria-label="Remove">Remove</button>
     </div>`;
   }).join("") || `<p class="sub">No concerts yet — add your first above.</p>`;
@@ -359,6 +361,22 @@ function renderList() {
     if (!confirm("Remove this concert?")) return;
     await api(`/api/concerts/${b.dataset.del}`, { method: "DELETE" });
     await loadConcerts();
+  });
+  $("list").querySelectorAll("[data-setlist]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Making playlist…";
+    $("listMsg").textContent = ""; $("listMsg").className = "msg";
+    const r = await api(`/api/concerts/${b.dataset.setlist}/setlist-playlist`, { method: "POST" });
+    if (r.ok) {
+      b.outerHTML = `<a href="${esc(r.data.playlistUrl)}" target="_blank" rel="noopener">Playlist ↗</a>`;
+      $("listMsg").textContent = `Setlist playlist ready — ${r.data.songCount} songs${r.data.reused ? " (already existed)" : ""}.`;
+      $("listMsg").className = "msg ok";
+    } else {
+      b.disabled = false; b.textContent = "Setlist";
+      const hint = r.data.code === "spotify_not_connected"
+        ? " Connect Spotify under “Recommended for you” above first."
+        : r.data.code === "spotify_reconnect_needed" ? " Reconnect Spotify (the button above Recommended lists will say so), then try again." : "";
+      $("listMsg").textContent = `${r.data.error || "Couldn’t make the playlist."}${hint}`;
+    }
   });
 }
 $("moreBtn").onclick = () => { SHOWN += 160; renderList(); };
@@ -517,11 +535,13 @@ async function loadSpotifyStatus() {
     $("spotStatus").textContent = "Spotify connect activates once the owner adds a Spotify app client (see cloudflare/README.md). Recommendations from your concert history still work.";
     return;
   }
-  $("spotConnect").classList.toggle("hidden", s.connected);
+  const needsReconnect = s.connected && s.canCreatePlaylists === false;
+  $("spotConnect").classList.toggle("hidden", s.connected && !needsReconnect);
+  $("spotConnect").textContent = needsReconnect ? "Reconnect Spotify (for setlists)" : "Connect Spotify";
   $("spotDisconnect").classList.toggle("hidden", !s.connected);
   $("spotStatus").textContent = s.connected
-    ? `Spotify connected${s.displayName ? ` as ${s.displayName}` : ""}${s.topArtists.length ? ` — top: ${s.topArtists.slice(0, 5).join(", ")}` : ""}.`
-    : "Optional: connect Spotify so your listening improves picks.";
+    ? `Spotify connected${s.displayName ? ` as ${s.displayName}` : ""}${s.topArtists.length ? ` — top: ${s.topArtists.slice(0, 5).join(", ")}` : ""}.${needsReconnect ? " Reconnect once to enable setlist playlists." : ""}`
+    : "Optional: connect Spotify so your listening improves picks and past shows get setlist playlists.";
 }
 $("spotConnect").onclick = () => { location.href = `${API()}/api/spotify/connect`; };
 $("spotDisconnect").onclick = async () => {

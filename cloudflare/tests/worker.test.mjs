@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,6 +35,7 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from setlist_playlists")) return this.setlists.filter(r => r.user_id === a[0] && r.concert_id === a[1]);
     if (s.includes("from spotify_tokens")) return this.spotify.filter(r => r.user_id === a[0]);
     if (s.includes("from recommendations_cache")) return this.recCache.filter(r => r.user_id === a[0] && r.cache_key === a[1] && r.expires_at > a[2]);
     if (s.includes("from calendar_connections where enabled")) return this.calendars.filter(c => c.enabled === 1);
@@ -79,7 +80,7 @@ class FakeDB {
     } else if (s.startsWith("insert into rate_limits")) {
       this.rates.set(a[0], { key: a[0], count: a[1], reset_at: a[2] });
     } else if (s.startsWith("insert into spotify_tokens")) {
-      const keys = ["user_id", "spotify_user_id", "display_name", "access_token_enc", "refresh_token_enc", "expires_at", "top_artists", "top_genres", "updated_at"];
+      const keys = ["user_id", "spotify_user_id", "display_name", "access_token_enc", "refresh_token_enc", "expires_at", "top_artists", "top_genres", "scopes", "updated_at"];
       const row = Object.fromEntries(keys.map((k, i) => [k, a[i]]));
       const i = this.spotify.findIndex(r => r.user_id === a[0]);
       if (i >= 0) this.spotify[i] = row; else this.spotify.push(row);
@@ -89,6 +90,9 @@ class FakeDB {
       const row = { user_id: a[0], cache_key: a[1], payload: a[2], expires_at: a[3], created_at: a[4] };
       const i = this.recCache.findIndex(r => r.user_id === a[0] && r.cache_key === a[1]);
       if (i >= 0) this.recCache[i] = row; else this.recCache.push(row);
+    } else if (s.startsWith("insert into setlist_playlists")) {
+      const keys = ["user_id", "concert_id", "spotify_playlist_id", "playlist_url", "song_count", "created_at"];
+      this.setlists.push(Object.fromEntries(keys.map((k, i) => [k, a[i]])));
     } else if (s.startsWith("insert into calendar_connections")) {
       const row = { id: a[0], user_id: a[1], label: a[2], feed_url_encrypted: a[3], enabled: 1, last_synced_at: null, last_status: "", last_counts: "{}", created_at: a[4], updated_at: a[5] };
       const i = this.calendars.findIndex(c => c.user_id === a[1]);
@@ -478,6 +482,104 @@ test("spotify connect and ranked recommendations", async () => {
   assert.equal(barePayload.configured.ticketmaster, false);
   assert.deepEqual(barePayload.recommendations, []);
   assert.equal(barePayload.taste.concertArtists[0].name, "Solo Act");
+});
+
+test("setlist playlist: setlist.fm songs matched on Spotify, created once", async () => {
+  const ctx = { waitUntil() {} };
+  const keyB64 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  const env = {
+    DB: new FakeDB(), SETLISTFM_API_KEY: "sfkey",
+    SPOTIFY_CLIENT_ID: "cid", SPOTIFY_CLIENT_SECRET: "csec", FEED_ENCRYPTION_KEY: keyB64,
+  };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let tokenScope = "user-top-read user-read-email playlist-modify-private";
+  let playlistCreates = 0, addedUris = null, playlistName = "";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes("accounts.spotify.com/api/token")) return { ok: true, status: 200, json: async () => ({ access_token: "access1", refresh_token: "refresh1", expires_in: 3600, scope: tokenScope }) };
+    if (u.includes("api.spotify.com/v1/me/top/artists")) return { ok: true, status: 200, json: async () => ({ items: [{ id: "sp1", name: "Glass Harbor", genres: ["rock"] }] }) };
+    if (u.includes("api.spotify.com/v1/me/playlists")) {
+      playlistCreates++;
+      playlistName = JSON.parse(opts.body).name;
+      return { ok: true, status: 201, json: async () => ({ id: "pl1" }) };
+    }
+    if (u.includes("/playlists/pl1/tracks")) { addedUris = JSON.parse(opts.body).uris; return { ok: true, status: 201, json: async () => ({ snapshot_id: "s1" }) }; }
+    if (u.includes("api.spotify.com/v1/me")) return { ok: true, status: 200, json: async () => ({ id: "user1", display_name: "Hank" }) };
+    if (u.includes("api.spotify.com/v1/search")) {
+      const q = new URL(u).searchParams.get("q");
+      if (q.includes("Harbor Lights")) return { ok: true, status: 200, json: async () => ({ tracks: { items: [{ uri: "spotify:track:1", name: "Harbor Lights - Live", artists: [{ name: "Glass Harbor" }] }] } }) };
+      if (q.includes("Mladek")) return { ok: true, status: 200, json: async () => ({ tracks: { items: [
+        { uri: "spotify:track:2", name: "Mladek", artists: [{ name: "Someone Else" }] },
+        { uri: "spotify:track:3", name: "Mladek", artists: [{ name: "Glass Harbor" }] },
+      ] } }) };
+      return { ok: true, status: 200, json: async () => ({ tracks: { items: [] } }) };
+    }
+    if (u.includes("api.setlist.fm")) {
+      const artist = new URL(u).searchParams.get("artistName");
+      if (artist === "Glass Harbor") return { ok: true, status: 200, json: async () => ({ setlist: [{
+        eventDate: "15-03-2024", artist: { name: "Glass Harbor" },
+        sets: { set: [{ song: [{ name: "Intro", tape: true }, { name: "Harbor Lights" }, { name: "Mladek" }] }] },
+      }] }) };
+      return { ok: true, status: 200, json: async () => ({ setlist: [] }) };
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+    const cookie = res.headers.get("Set-Cookie").split(";")[0];
+    const mkConcert = async body => {
+      res = await call("/api/concerts", { method: "POST", cookie, body });
+      return (await res.json()).concert;
+    };
+    const past = await mkConcert({ date: "2024-03-15", bands: ["Glass Harbor", "Nightjar"], venue: "Neptune Theatre", city: "Seattle" });
+    const future = await mkConcert({ date: futureKey(30), bands: ["Glass Harbor"], venue: "Neptune Theatre", city: "Seattle" });
+    const unknown = await mkConcert({ date: "2024-04-01", bands: ["Unknown Band"], venue: "Club", city: "Seattle" });
+
+    // future show: not yet
+    res = await call(`/api/concerts/${future.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal(res.status, 400);
+
+    // no Spotify connected yet
+    res = await call(`/api/concerts/${past.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).code, "spotify_not_connected");
+
+    // connect with only the old scopes -> reconnect needed
+    tokenScope = "user-top-read user-read-email";
+    res = await call("/api/spotify/connect", { cookie });
+    const state1 = decodeURIComponent(res.headers.get("Set-Cookie").match(/stubs_spotify_state=([^;]+)/)[1]);
+    assert.match(res.headers.get("Location"), /playlist-modify-private/);
+    res = await call(`/api/spotify/callback?code=x&state=${state1}`, { cookie: `${cookie}; stubs_spotify_state=${state1}` });
+    assert.equal(res.status, 302);
+    res = await call(`/api/concerts/${past.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).code, "spotify_reconnect_needed");
+
+    // reconnect with playlist scope granted -> playlist built from the setlist
+    tokenScope = "user-top-read user-read-email playlist-modify-private";
+    res = await call("/api/spotify/connect", { cookie });
+    const state2 = decodeURIComponent(res.headers.get("Set-Cookie").match(/stubs_spotify_state=([^;]+)/)[1]);
+    res = await call(`/api/spotify/callback?code=x&state=${state2}`, { cookie: `${cookie}; stubs_spotify_state=${state2}` });
+    assert.equal(res.status, 302);
+    res = await call(`/api/concerts/${past.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal(res.status, 200);
+    const made = await res.json();
+    assert.equal(made.playlistUrl, "https://open.spotify.com/playlist/pl1");
+    assert.equal(made.songCount, 2); // tape intro skipped, Nightjar had no setlist
+    assert.deepEqual(made.bandsFound, ["Glass Harbor"]);
+    assert.ok(playlistName.startsWith("2024-03-15 · Glass Harbor / Nightjar @ Neptune Theatre"));
+    assert.deepEqual(addedUris, ["spotify:track:1", "spotify:track:3"]); // artist match wins for Mladek
+
+    // second tap reuses the stored playlist
+    res = await call(`/api/concerts/${past.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal((await res.json()).reused, true);
+    assert.equal(playlistCreates, 1);
+
+    // no setlist posted -> clear 404
+    res = await call(`/api/concerts/${unknown.id}/setlist-playlist`, { method: "POST", cookie });
+    assert.equal(res.status, 404);
+  } finally { globalThis.fetch = realFetch; }
 });
 
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {
