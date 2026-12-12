@@ -215,6 +215,21 @@ class AddedShows(unittest.TestCase):
             ids = [s["id"] for s in json.load(f)["upcoming"]]
         self.assertIn("a-new", ids)
 
+    def test_merge_preserves_unified_intake_columns(self):
+        # concerts.csv rows from the calendar/ticket-email/Songkick intakes carry
+        # Source/External ID/Start Time/Doors Time; the deploy merge must not
+        # drop them. App-added shows keep their start time too.
+        write(self.csv, "Start Date,End Date,Nonstandard Concert Type,Status,Concert Name,Bands Seen,Bands Not Seen,Venue,Location,URL,Source,External ID,Start Time,Doors Time\n"
+                        '12/20/2026,,,Upcoming,,Glass Harbor,,The Fillmore,"San Francisco, CA",https://www.ticketmaster.com/x/event/xyz789,ticketmaster,order-42,20:00,19:00\n')
+        out = os.path.join(self.dir.name, "all.csv")
+        added_shows.merge(self.csv, self.json, out, today="2026-11-23")
+        rows = added_shows.read_csv(out)
+        seeded = rows[0]
+        self.assertEqual((seeded["Source"], seeded["External ID"], seeded["Start Time"], seeded["Doors Time"]),
+                         ("ticketmaster", "order-42", "20:00", "19:00"))
+        app_added = [r for r in rows if r["ID"] == "a-new"][0]
+        self.assertEqual(app_added["Start Time"], "20:00")
+
     def test_prune_removes_shows_that_reached_concert_archives(self):
         gone = added_shows.prune(self.csv, self.json)
         self.assertEqual(sorted(s["id"] for s in gone), ["a-dupe", "a-dupe-venue"])

@@ -20,7 +20,10 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("America/Los_Angeles")
 HEADERS = ["Start Date", "End Date", "Nonstandard Concert Type", "Status", "Concert Name",
-           "Bands Seen", "Bands Not Seen", "Venue", "Location", "URL"]
+           "Bands Seen", "Bands Not Seen", "Venue", "Location", "URL",
+           # Unified-intake columns (scripts/sync_calendar.py): preserved through
+           # the deploy merge below instead of being dropped by the writer.
+           "Source", "External ID", "Start Time", "Doors Time"]
 
 
 def norm(s):
@@ -75,7 +78,8 @@ def to_row(show, today):
         "Bands Seen": " / ".join(show.get("bands", [])), "Bands Not Seen": "",
         "Venue": show.get("venue", ""),
         "Location": ", ".join(p for p in (show.get("city"), show.get("state"), show.get("country")) if p),
-        "URL": "", "ID": show["id"],
+        "URL": "", "Source": "", "External ID": "", "Start Time": show.get("start", "") or "",
+        "Doors Time": "", "ID": show["id"],
     }
 
 
