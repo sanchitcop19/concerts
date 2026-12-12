@@ -12,7 +12,7 @@ import csv, json, os, re, sys, time, unicodedata, urllib.parse, urllib.request
 from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_widget_json import TZ, col, parse_date, split_bands  # noqa: E402
+from build_widget_json import TZ, col, parse_date, show_id, split_bands  # noqa: E402
 
 API = "https://app.ticketmaster.com/discovery/v2/events.json"
 
@@ -123,9 +123,9 @@ def upcoming_shows(src):
             d = parse_date(col(row, "Start Date", "Date"))
             if not d or d < today or col(row, "Status").lower() not in ("upcoming", ""):
                 continue
-            url, loc = col(row, "URL"), col(row, "Location")
+            loc = col(row, "Location")
             yield {
-                "id": col(row, "ID") or (url.rstrip("/").split("/")[-1] if url else ""),  # ID: shows added in the app
+                "id": show_id(row),  # ID column (app-added shows) wins inside show_id
                 "date": d,
                 "bands": split_bands(col(row, "Bands Seen", "Concert Name", "Bands Not Seen")),
                 "venue": col(row, "Venue"),

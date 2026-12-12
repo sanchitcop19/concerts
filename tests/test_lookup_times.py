@@ -225,6 +225,21 @@ class UpcomingShows(unittest.TestCase):
         self.assertEqual(shows[0]["venue"], "Neptune Theatre")
         self.assertEqual(shows[2]["date"], TODAY + timedelta(days=3))
 
+    def test_id_uses_source_and_external_id_for_non_ca_rows(self):
+        new_cols = COLUMNS + ["Source", "External ID", "Start Time", "Doors Time"]
+        r = row(**{"URL": "https://www.ticketmaster.com/x/event/abc123",
+                   "Source": "ticketmaster", "External ID": "abc123",
+                   "Start Time": "21:00", "Doors Time": "20:00"})
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "concerts.csv")
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                wcsv = csv.DictWriter(f, fieldnames=new_cols)
+                wcsv.writeheader()
+                wcsv.writerow(r)
+            shows = list(L.upcoming_shows(path))
+        self.assertEqual([(s["bands"], s["id"]) for s in shows],
+                         [(["Some Band"], "ticketmaster-abc123")])
+
 
 class MainMerge(unittest.TestCase):
     """times.json merge: fresh lookups replace previous times for upcoming

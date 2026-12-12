@@ -37,6 +37,15 @@ class BuildUpcomingShows(unittest.TestCase):
                          [["Today Band"], ["Future Band"], ["Next Year Band"]])
         self.assertEqual(shows[0]["date"], "2026-12-11")
 
+    def test_new_columns_tolerated_and_ignored(self):
+        # New-header rows (Source/External ID/Start Time/Doors Time) and
+        # old-header rows (keys absent) build the identical show.
+        with_new = row(**{"Source": "calendar", "External ID": "evt-1",
+                          "Start Time": "20:00", "Doors Time": "19:00"})
+        without_new = row()
+        self.assertEqual(u.build_upcoming_shows([with_new], today=TODAY),
+                         u.build_upcoming_shows([without_new], today=TODAY))
+
     def test_multi_day_end_date(self):
         shows = u.build_upcoming_shows([
             row(**{"Start Date": "12/13/2026", "End Date": "12/15/2026"}),

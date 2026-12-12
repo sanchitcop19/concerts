@@ -7,7 +7,7 @@ It holds how many shows you've been to and the next upcoming ones. The widget
 counts any of those that have since passed, so the number stays right between deploys.
 Start/doors times come from times.json (scripts/lookup_times.py) when given.
 """
-import csv, json, sys
+import csv, json, re, sys
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -40,6 +40,26 @@ def split_bands(s):
     return out
 
 
+def show_id(row):
+    """The dashboard's per-show id (#/show/<id>) for a CSV row. Mirrors index.html exactly:
+    an explicit ID column (shows added in the app, via added_shows.merge) wins; Concert
+    Archives shows keep their URL slug (widget links and setlist keys depend on it);
+    other sources use "<source>-<external id>". Tolerates old-header rows with no
+    Source/External ID columns (falls back to the URL slug)."""
+    explicit = col(row, "ID")
+    if explicit:
+        return explicit
+    url = col(row, "URL")
+    slug = url.rstrip("/").split("/")[-1] if url else ""
+    if slug and "concertarchives.org" in url:
+        return slug
+    ext = col(row, "External ID")
+    if ext:
+        src = re.sub(r"[^a-z0-9-]+", "-", col(row, "Source").lower()).strip("-") or "show"
+        return f"{src}-{ext}"
+    return slug
+
+
 def main(src, dst, times_path=None):
     times = {}
     if times_path:
@@ -61,10 +81,12 @@ def main(src, dst, times_path=None):
                 if not future:
                     continue  # stale "Upcoming"; the calendar sync flips these to Past
                 bands = split_bands(col(row, "Bands Seen", "Concert Name", "Bands Not Seen"))
-                url = col(row, "URL")
                 location = col(row, "Location")
-                sid = col(row, "ID") or (url.rstrip("/").split("/")[-1] if url else "")  # ID: shows added in the app
+                sid = show_id(row)  # ID column (app-added shows) wins inside show_id
                 t = times.get(sid, {})
+                # Times written into the CSV (calendar/email rows) beat the Ticketmaster lookup.
+                t = {**t, **{k: t2 for k, t2 in
+                             (("start", col(row, "Start Time")), ("doors", col(row, "Doors Time"))) if t2}}
                 upcoming.append({
                     "date": d.isoformat(),
                     "title": bands[0] if bands else col(row, "Concert Name") or "Concert",
