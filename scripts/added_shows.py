@@ -13,6 +13,17 @@ concerts.csv, `prune` drops the added copy so it isn't counted twice.
 
 added.json: {"shows":[{"id","date":"YYYY-MM-DD","bands":[...],"title","venue","city","state",
 "country","status":"" or "cancelled","start":"20:00","url":event page,"source":"tm:..."}]}
+
+Unified-intake columns (Source/External ID/Start Time/Doors Time, see
+scripts/sync_calendar.py) pass through merge() untouched for concerts.csv rows.
+For app-added shows the mapping is: source "tm:<id>" -> Source=ticketmaster,
+External ID=<id>; source "sl:<...>" -> Source=setlistfm, External ID=<rest>;
+source "manual" (typed in by hand) -> Source/External ID empty. Their identity
+in the merged CSV remains the ID column (the app-local "a-..." id); Start Time
+carries the show's "start". Ticket-email/Songkick merges dedupe against
+added.json before creating a CSV row, so an app-added show stays canonical
+(the sync's prune step then only drops it once the show lands in concerts.csv
+itself via calendar/email/Songkick).
 """
 import csv, json, re, sys, unicodedata
 from datetime import datetime
@@ -20,7 +31,10 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("America/Los_Angeles")
 HEADERS = ["Start Date", "End Date", "Nonstandard Concert Type", "Status", "Concert Name",
-           "Bands Seen", "Bands Not Seen", "Venue", "Location", "URL"]
+           "Bands Seen", "Bands Not Seen", "Venue", "Location", "URL",
+           # Unified-intake columns (scripts/sync_calendar.py): preserved through
+           # the deploy merge below instead of being dropped by the writer.
+           "Source", "External ID", "Start Time", "Doors Time"]
 
 
 def norm(s):
@@ -64,18 +78,34 @@ def same_show(show, row):
     return any(overlap(a, b) for a in show.get("bands", []) for b in csv_bands(row))
 
 
+def source_fields(show):
+    """added.json `source` (the origin event's id, or "manual") -> unified-intake
+    (Source, External ID). See the module docstring for the mapping."""
+    raw = (show.get("source") or "").strip()
+    if raw.startswith("tm:"):
+        return "ticketmaster", raw[3:]
+    if raw.startswith("sl:"):
+        return "setlistfm", raw[3:]
+    if raw and raw != "manual" and ":" in raw:
+        origin, ext = raw.split(":", 1)
+        return re.sub(r"[^a-z0-9-]", "-", origin.lower()).strip("-"), ext
+    return "", ""
+
+
 def to_row(show, today):
     status = (show.get("status") or "").strip().lower()
     if status not in ("cancelled", "canceled"):
         status = "upcoming" if show["date"] > today else "past"
     y, m, d = show["date"].split("-")
+    source, external_id = source_fields(show)
     return {
         "Start Date": f"{m}/{d}/{y}", "End Date": "", "Nonstandard Concert Type": "",
         "Status": status.capitalize(), "Concert Name": show.get("title", ""),
         "Bands Seen": " / ".join(show.get("bands", [])), "Bands Not Seen": "",
         "Venue": show.get("venue", ""),
         "Location": ", ".join(p for p in (show.get("city"), show.get("state"), show.get("country")) if p),
-        "URL": "", "ID": show["id"],
+        "URL": show.get("url", "") or "", "Source": source, "External ID": external_id,
+        "Start Time": show.get("start", "") or "", "Doors Time": "", "ID": show["id"],
     }
 
 

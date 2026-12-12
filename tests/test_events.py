@@ -215,6 +215,39 @@ class AddedShows(unittest.TestCase):
             ids = [s["id"] for s in json.load(f)["upcoming"]]
         self.assertIn("a-new", ids)
 
+    def test_merge_preserves_unified_intake_columns(self):
+        # concerts.csv rows from the calendar/ticket-email/Songkick intakes carry
+        # Source/External ID/Start Time/Doors Time; the deploy merge must not
+        # drop them. App-added shows keep their start time too.
+        write(self.csv, "Start Date,End Date,Nonstandard Concert Type,Status,Concert Name,Bands Seen,Bands Not Seen,Venue,Location,URL,Source,External ID,Start Time,Doors Time\n"
+                        '12/20/2026,,,Upcoming,,Glass Harbor,,The Fillmore,"San Francisco, CA",https://www.ticketmaster.com/x/event/xyz789,ticketmaster,order-42,20:00,19:00\n')
+        out = os.path.join(self.dir.name, "all.csv")
+        added_shows.merge(self.csv, self.json, out, today="2026-11-23")
+        rows = added_shows.read_csv(out)
+        seeded = rows[0]
+        self.assertEqual((seeded["Source"], seeded["External ID"], seeded["Start Time"], seeded["Doors Time"]),
+                         ("ticketmaster", "order-42", "20:00", "19:00"))
+        app_added = [r for r in rows if r["ID"] == "a-new"][0]
+        self.assertEqual(app_added["Start Time"], "20:00")
+
+    def test_to_row_maps_source_field_to_intake_columns(self):
+        tm = added_shows.to_row({"id": "a-x", "date": "2026-12-24", "bands": ["New Band"],
+                                 "venue": "Tractor Tavern", "start": "20:00",
+                                 "url": "https://www.ticketmaster.com/event/TM123",
+                                 "source": "tm:TM123"}, "2026-11-23")
+        self.assertEqual((tm["Source"], tm["External ID"], tm["Start Time"]),
+                         ("ticketmaster", "TM123", "20:00"))
+        self.assertEqual(tm["URL"], "https://www.ticketmaster.com/event/TM123")
+        sl = added_shows.to_row({"id": "a-y", "date": "2026-12-24", "bands": ["Old Band"],
+                                 "source": "sl:venue9:2026-12-24"}, "2026-11-23")
+        self.assertEqual((sl["Source"], sl["External ID"]), ("setlistfm", "venue9:2026-12-24"))
+        manual = added_shows.to_row({"id": "a-z", "date": "2026-12-24", "bands": ["Typed Band"],
+                                     "source": "manual"}, "2026-11-23")
+        self.assertEqual((manual["Source"], manual["External ID"]), ("", ""))
+        nosrc = added_shows.to_row({"id": "a-w", "date": "2026-12-24", "bands": ["No Source Band"]},
+                                   "2026-11-23")
+        self.assertEqual((nosrc["Source"], nosrc["External ID"]), ("", ""))
+
     def test_prune_removes_shows_that_reached_concert_archives(self):
         gone = added_shows.prune(self.csv, self.json)
         self.assertEqual(sorted(s["id"] for s in gone), ["a-dupe", "a-dupe-venue"])

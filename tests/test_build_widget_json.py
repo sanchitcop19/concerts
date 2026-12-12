@@ -214,5 +214,45 @@ class TimesMerge(unittest.TestCase):
                 self.assertNotIn("start", json.load(f)["upcoming"][0])
 
 
+class ShowId(unittest.TestCase):
+    def test_canonical_ids(self):
+        self.assertEqual(w.show_id({"URL": "https://www.concertarchives.org/sanchitcop19/concerts/abc-def"}), "abc-def")
+        self.assertEqual(w.show_id({"URL": "https://www.ticketmaster.com/x/event/abc", "Source": "ticketmaster", "External ID": "abc"}),
+                         "ticketmaster-abc")
+        self.assertEqual(w.show_id({"URL": "https://example.com/show/xyz"}), "xyz")
+        self.assertEqual(w.show_id({}), "")
+        # App-added shows (added_shows.merge ID column) keep their id verbatim.
+        self.assertEqual(w.show_id({"ID": "a-new", "URL": "https://www.concertarchives.org/x/y"}), "a-new")
+
+    def test_old_header_row_without_new_columns(self):
+        # DictReader on the old 10-column header: no Source/External ID keys at all.
+        r = row()
+        self.assertEqual(w.show_id(r), "future-1")
+
+    def test_new_header_row_csv_times_beat_times_json(self):
+        new_cols = COLUMNS + ["Source", "External ID", "Start Time", "Doors Time"]
+        r = row(**{"URL": "https://www.ticketmaster.com/x/event/abc123",
+                   "Source": "ticketmaster", "External ID": "abc123",
+                   "Start Time": "21:00", "Doors Time": "20:00"})
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "concerts.csv")
+            dst = os.path.join(d, "widget.json")
+            times_path = os.path.join(d, "times.json")
+            with open(src, "w", newline="", encoding="utf-8") as f:
+                wr = csv.DictWriter(f, fieldnames=new_cols)
+                wr.writeheader()
+                wr.writerow(r)
+            with open(times_path, "w", encoding="utf-8") as f:
+                json.dump({"ticketmaster-abc123": {"start": "18:00", "doors": "17:00"}}, f)
+            with redirect_stdout(StringIO()):
+                w.main(src, dst, times_path)
+            with open(dst, encoding="utf-8") as f:
+                out = json.load(f)
+        (show,) = out["upcoming"]
+        self.assertEqual(show["id"], "ticketmaster-abc123")
+        self.assertEqual(show["start"], "21:00")   # CSV wins over times.json
+        self.assertEqual(show["doors"], "20:00")
+
+
 if __name__ == "__main__":
     unittest.main()

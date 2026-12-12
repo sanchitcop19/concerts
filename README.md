@@ -16,6 +16,50 @@ The dashboard reads the first of these files it finds:
 
 Column names are detected automatically (date, bands/artists, venue, city, state, country). The page footer shows which column it mapped to each field.
 
+## How shows get into the archive
+
+Every avenue below lands in `data/concerts.csv` automatically (the "Sync from calendar" workflow runs every 10 minutes and redeploys when anything changes). Newer rows carry four extra columns — `Source`, `External ID`, `Start Time`, `Doors Time` — appended to the original ten; older files without them still read fine, and the next sync rewrites the file with the new header.
+
+| Avenue | CSV `Source` | Keyed by | Deletions |
+|---|---|---|---|
+| Concert Archives calendar (`CALENDAR_ICS_URL`) | `concertarchives` | Concert Archives URL; bands never overwritten by the feed title | Removing a show there removes the row here (safety-capped, see below) |
+| Your dedicated "Concerts" calendar (`CONCERTS_CALENDAR_ICS_URL`) | `calendar` | Event UID; title must look like "Bands @ Venue" or link to ticketmaster/songkick/setlist.fm/concertarchives/bandsintown | Deleting the calendar event deletes the row |
+| Ticket emails (Gmail → `data/email-shows.json`) | sender: `ticketmaster`, `axs`, `seatgeek`, `dice`, `eventbrite`, `bandsintown` | Order reference, else event id/hash from the event URL | **Never** deleted by absence; deduped against existing rows by URL, then artist + date + venue |
+| Songkick attendance (`SONGKICK_API_KEY` + `SONGKICK_USERNAME`) | `songkick` | Songkick event id | **Never** deleted by absence; deduped like ticket emails |
+| **Add show** in the app (`data/added.json`) | `ticketmaster`/`setlistfm` from the origin event (`tm:`/`sl:` ids), empty if typed in by hand | App-local id (the deploy merge's `ID` column) | Pruned from `added.json` once the show lands in `concerts.csv` itself |
+| Manual upload / spreadsheet import | *(empty)* | — | **Never** deleted by any sync |
+
+Safety: calendar deletions only apply to sources that appeared in a successfully fetched feed, and a run that would remove more than 10 shows in total changes nothing (`--force` overrides). A cancelled calendar event marks the show Cancelled.
+
+### Ticket emails (Gmail → GitHub)
+
+`automation/gmail-to-tickets.gs` is a Google Apps Script that runs in **your own Google account**, checks Gmail hourly for Ticketmaster/AXS/SeatGeek/DICE/Eventbrite order confirmations and Bandsintown "you're going" reminders, and commits only the structured show facts (artist, date/time, venue, city, event URL, order reference) to `data/email-shows.json`. Email bodies, prices paid, and payment details are never stored. `scripts/merge_email_shows.py` then merges that file into `data/concerts.csv`. The sync workflow runs calendar → ticket-email → Songkick → `added_shows.py prune`, and the email/Songkick merges also dedupe against app-added shows in `data/added.json` (skipping entries that duplicate one), so no avenue double-counts a show.
+
+One-time setup (~5 minutes), as its **own** Apps Script project so its trigger doesn't clash with `automation/gmail-to-github.gs`:
+1. Go to https://script.google.com → New project, paste in `automation/gmail-to-tickets.gs`.
+2. Project Settings → Script Properties → add `GITHUB_TOKEN` (a fine-grained token with **Contents: Read and write** on only this repo) and `GITHUB_REPO` = `sanchitcop19/concerts`.
+3. Run `syncTickets` once and approve the Gmail/UrlFetch permission prompts.
+4. Run `installTrigger` once; it then checks every hour. Fixture tests for the parsers: `node automation/test_gmail_to_tickets.js`.
+
+### Secrets the owner still needs to set
+
+Under **Settings → Secrets and variables → Actions** (optional ones no-op safely when absent):
+- `CALENDAR_ICS_URL` — existing Concert Archives calendar secret address (unchanged).
+- `CONCERTS_CALENDAR_ICS_URL` — the same kind of secret iCal address for your own dedicated "Concerts" calendar.
+- `SONGKICK_API_KEY` + `SONGKICK_USERNAME` — apply at https://www.songkick.com/api, then set both; until then the Songkick step skips.
+
+### Subscribable calendar of upcoming shows
+
+Every deploy also publishes `_site/data/concerts.ics` (`scripts/build_calendar_ics.py`): subscribe in Google Calendar (Other calendars → From URL) or Apple Calendar (File → New Calendar Subscription) to `https://sanchitcop19.github.io/concerts/data/concerts.ics` and upcoming shows appear with doors/start times and a reminder, with stable UIDs so nothing duplicates.
+
+### Honest limits
+
+- **Bandsintown and Ticketmaster "going" marks have no APIs**, and outbound writes to those services aren't possible. Bandsintown is covered by enabling its phone calendar-sync into your dedicated "Concerts" calendar above; Ticketmaster purchases are covered by the ticket emails, but a bare "going" tap on Ticketmaster itself won't sync.
+- The Gmail parsers are heuristics matched to each sender's current email layouts (fixture-tested, but a sender redesign can make one miss — check `data/email-shows.json` and the script's execution logs if a bought show doesn't appear). The first run processes the last 90 days.
+- Songkick only returns what its (approval-gated) calendar API exposes for events marked attending.
+- If the Concert Archives feed sits behind Cloudflare's bot check, that feed fails with a warning and the other feeds still sync.
+- Because ticket-email and Songkick rows are never deleted by absence, a wrong parse stays until you delete the row by hand.
+
 ### Recommended: automatic, from your calendar
 Concert Archives adds every show to a Google Calendar called **Sanchit's Concert Archive**. Every 10 minutes, `.github/workflows/sync-calendar.yml` reads that calendar, merges any new or changed shows into `data/concerts.csv` (`scripts/sync_calendar.py`), and redeploys the site. You don't have to export anything.
 
@@ -24,7 +68,7 @@ One-time setup:
 2. In this repo, go to **Settings → Secrets and variables → Actions → New repository secret**. Name it `CALENDAR_ICS_URL` and paste the link. `webcal://` links work as-is.
 3. Under **Actions → Sync from calendar → Run workflow**, run it once now. After that it runs every 10 minutes, so a new show appears on the site about 10–15 minutes after it lands on your calendar.
 
-Treat the feed link like a password: keep it in the secret only, never in a file. The sync only adds or updates shows and never deletes any. A show that's been cancelled still needs a fresh export to be marked Cancelled.
+Treat the feed link like a password: keep it in the secret only, never in a file. The sync adds and updates shows, marks cancelled ones Cancelled, and removes shows deleted from the calendar (safety-capped — see "How shows get into the archive" above). A dedicated "Concerts" calendar can be synced the same way via the optional `CONCERTS_CALENDAR_ICS_URL` secret.
 
 ### Option A: upload by hand
 On GitHub, open `data/`, click **Add file → Upload files**, drop in the export, and rename it to `concerts.csv` (or `concerts.xlsx`). The site redeploys in about a minute.
