@@ -30,6 +30,7 @@ const norm = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 const args = process.argv.slice(2);
 const opt = name => { const a = args.find(x => x.startsWith(`--${name}=`)); return a ? a.split("=")[1] : null; };
 const maxRows = Number(opt("max-rows")) || 20000;
+const concurrency = Math.max(1, Number(opt("concurrency")) || 3);
 const maxMetros = Number(opt("metros")) || Infinity;
 const sources = new Set((opt("sources") || "api,fever,eventbrite,axs,bandsintownweb").split(",").map(s => s.trim()).filter(Boolean));
 const metroFilter = args.filter(a => !a.startsWith("--") && !/^(https?:)?\/\//.test(a)).map(norm);
@@ -229,8 +230,15 @@ async function fetchText(url) {
   return { status: r.status, text: await r.text().catch(() => "") };
 }
 
-for (const [metro, checklist] of metros) {
-  if (written >= maxRows) { console.log(`Row cap ${maxRows} reached — stopping.`); break; }
+let metroIdx = 0;
+let flushChain = Promise.resolve();
+const enqueueFlush = stmts => {
+  const run = flushChain.then(() => flushSql(stmts));
+  flushChain = run.catch(() => {});
+  return run;
+};
+async function processMetro([metro, checklist]) {
+  if (written >= maxRows) { console.log(`Row cap ${maxRows} reached — skipping ${metro}.`); return; }
   const metroKey = norm(metro);
   const candidates = [];
   const seenVenueNorms = new Set();
@@ -302,7 +310,7 @@ for (const [metro, checklist] of metros) {
     sourceCounts[c.source] = (sourceCounts[c.source] || 0) + 1;
     if (c.venue) seenVenueNorms.add(norm(c.venue));
   }
-  const okFlush = flushSql(stmts);
+  const okFlush = await enqueueFlush(stmts);
   written += okFlush ? stmts.length : 0;
   const covered = checklist.filter(name => {
     const n = norm(name);
@@ -311,5 +319,10 @@ for (const [metro, checklist] of metros) {
   console.log(`${metro}: candidates=${candidates.length} written=${okFlush ? stmts.length : 0} venues=${seenVenueNorms.size} checklist ${covered.length}/${checklist.length}`);
   await sleep(300);
 }
-
+await Promise.all(Array.from({ length: concurrency }, async () => {
+  while (metroIdx < metros.length) {
+    const entry = metros[metroIdx++];
+    await processMetro(entry);
+  }
+}));
 console.log(`\nSUMMARY rowsWritten=${written} bySource=${JSON.stringify(sourceCounts)} (all sources free; no paid APIs used)`);

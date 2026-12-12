@@ -1137,7 +1137,7 @@ async function handleDiscover(request, env, user, url) {
     // pre-filter (segment is applied below as a post-filter), metro radius when
     // the city is a known metro so suburban venues are included.
     const tmEvents = [];
-    for (let page = 0; page < 10; page++) {
+    const fetchTmPage = page => {
       const p = new URLSearchParams({
         apikey: env.TICKETMASTER_API_KEY, size: "100", page: String(page), sort: "date,asc",
         startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
@@ -1145,18 +1145,27 @@ async function handleDiscover(request, env, user, url) {
       if (latlong) { p.set("latlong", latlong); p.set("radius", "25"); p.set("unit", "miles"); }
       else if (city) p.set("city", city);
       if (qText) p.set("keyword", qText);
-      const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
-      if (!upstream?.ok) {
-        if (page === 0) return err(request, env, 502, `Ticketmaster browse failed (${upstream ? `HTTP ${upstream.status}` : "network error"}).`);
-        break;
-      }
-      const j = await upstream.json().catch(() => ({}));
-      const evs = j._embedded?.events || [];
-      tmEvents.push(...evs);
-      pagesFetched++;
-      const totalPages = j.page?.totalPages ?? 1;
-      if (!evs.length || page + 1 >= totalPages) break;
-      await new Promise(r => setTimeout(r, 350)); // stay under Ticketmaster's 2 req/sec free quota
+      return fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+    };
+    const firstRes = await fetchTmPage(0);
+    if (!firstRes?.ok) return err(request, env, 502, `Ticketmaster browse failed (${firstRes ? `HTTP ${firstRes.status}` : "network error"}).`);
+    const firstJson = await firstRes.json().catch(() => ({}));
+    const firstEvents = firstJson._embedded?.events || [];
+    tmEvents.push(...firstEvents);
+    pagesFetched++;
+    const totalPages = Math.min(10, firstJson.page?.totalPages ?? 1);
+    if (firstEvents.length && totalPages > 1) {
+      // Remaining pages in parallel, staggered 350ms apart to respect the
+      // free quota's 2 req/sec while still overlapping the network waits.
+      const rest = await Promise.all(Array.from({ length: totalPages - 1 }, async (_, i) => {
+        await new Promise(r => setTimeout(r, (i + 1) * 350));
+        const res = await fetchTmPage(i + 1);
+        if (!res?.ok) return [];
+        pagesFetched++;
+        const j = await res.json().catch(() => ({}));
+        return j._embedded?.events || [];
+      }));
+      for (const evs of rest) tmEvents.push(...evs);
     }
     let mapped = tmEvents.map(mapDiscoverEvent).filter(Boolean);
     // Merge Songkick's separate inventory (indie venues Ticketmaster may not list),
