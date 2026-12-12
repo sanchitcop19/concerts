@@ -134,6 +134,21 @@ class Database(unittest.TestCase):
     def test_window(self):
         self.assertEqual(be.window(date(2026, 11, 23)), (date(2024, 11, 1), date(2027, 11, 30)))
 
+    def test_noop_run_is_not_a_change(self):
+        # A daily run that found nothing new must not rewrite the database just to
+        # bump `generated` (or setlist.fm's lastUpdated checkpoint).
+        evs = {"tm:A": be.tm_event(tm("A", "One", "2026-12-01"))}
+        index = {"generated": "2026-11-23T13:05:58-08:00", "months": {"2026-12": 1}, "count": 1,
+                 "setlistfm": {"done": ["Seattle|2024"], "cursor": {}, "lastUpdated": "20261123130558"}}
+        rerun = json.loads(json.dumps(index))
+        rerun["generated"] = "2026-12-11T11:23:00-08:00"          # only the stamp moved
+        rerun["setlistfm"]["lastUpdated"] = "20261211112300"      # only the checkpoint moved
+        self.assertFalse(be.db_changed(evs, index, evs, rerun))
+        rerun["setlistfm"]["done"] = ["Seattle|2024", "Seattle|2025"]  # backfill progressed
+        self.assertTrue(be.db_changed(evs, index, evs, rerun))
+        changed = dict(evs, **{"tm:B": be.tm_event(tm("B", "Two", "2026-12-02"))})
+        self.assertTrue(be.db_changed(evs, index, changed, index))     # month data changed
+
 
 class Markets(unittest.TestCase):
     def test_nearby_cities_join_the_busiest_one(self):

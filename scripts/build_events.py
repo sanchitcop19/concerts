@@ -18,7 +18,7 @@ Each event is compact: {"id","d":"YYYY-MM-DD","t":"20:00","n":name,"a":[acts],"v
 it's the United States. Without API keys it keeps what's already there.
 Standard library only.
 """
-import csv, json, math, os, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import copy, csv, json, math, os, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -370,6 +370,23 @@ def dedupe(events):
     return out
 
 
+def _index_without_volatile(index):
+    """Index copy minus the fields that change on every run: `generated`, and setlist.fm's
+    `lastUpdated` checkpoint (on its own it is not new data — done/cursor are the backfill state)."""
+    out = copy.deepcopy(index)
+    out.pop("generated", None)
+    state = out.get("setlistfm")
+    if isinstance(state, dict):
+        state.pop("lastUpdated", None)
+    return out
+
+
+def db_changed(old_events, old_index, events, index):
+    """True only when the month data or the backfill state actually changed, so a no-op
+    daily run leaves data/events untouched (no timestamp-only commit)."""
+    return events != old_events or _index_without_volatile(index) != _index_without_volatile(old_index)
+
+
 def write_db(events, index, out=OUT):
     os.makedirs(out, exist_ok=True)
     by_month = defaultdict(list)
@@ -397,6 +414,7 @@ def main():
     tm_key = os.environ.get("TICKETMASTER_API_KEY") or os.environ.get("TICKETMASTER_KEY")
     sl_key = os.environ.get("SETLISTFM_API_KEY")
     events, index = load_db()
+    old_events, old_index = copy.deepcopy(events), copy.deepcopy(index)
     print(f"database: {len(events)} events")
 
     # Markets: reuse known city locations, look up new ones once.
@@ -452,11 +470,19 @@ def main():
     events = {k: e for k, e in events.items() if first.isoformat() <= e["d"] <= last.isoformat()}
     events = dedupe(events)
     index.update({
-        "generated": datetime.now(TZ).isoformat(timespec="seconds"),
         "from": first.isoformat(), "to": last.isoformat(),
         "markets": [{k: m[k] for k in ("name", "state", "cities", "shows")} for m in markets],
         "geo": {k: list(v) for k, v in sorted(geo.items())},
     })
+    # Same months/count write_db derives, computed here so the comparison is against
+    # exactly what would be written.
+    months = Counter(e["d"][:7] for e in events.values())
+    index["months"] = {m: months[m] for m in sorted(months)}
+    index["count"] = sum(index["months"].values())
+    if not db_changed(old_events, old_index, events, index):
+        print(f"no changes: {len(events)} events unchanged, leaving data/events untouched")
+        return
+    index["generated"] = datetime.now(TZ).isoformat(timespec="seconds")
     write_db(events, index)
     print(f"wrote {len(events)} events, {first} to {last}")
 
