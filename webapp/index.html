@@ -43,6 +43,7 @@
   .concert .w{font-size:13px;color:var(--ink2)}
   .badge{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--ink2);white-space:nowrap}
   .del{color:#b3261e;border-color:transparent;background:none;padding:6px 8px}
+  .lnkbtn{border:0;background:none;color:var(--accent);font:inherit;font-weight:600;cursor:pointer;padding:0;text-align:left}
   .res{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;cursor:pointer;background:var(--surface)}
   .res img{width:72px;height:42px;object-fit:cover;border-radius:8px;flex:0 0 auto}
   .hidden{display:none!important}
@@ -99,6 +100,8 @@
       <button id="logoutBtn" type="button">Log out</button>
     </div>
     <div id="stats"></div>
+
+    <div id="artistView" class="card hidden"></div>
 
     <div class="card">
       <h2 style="margin-top:0">Browse upcoming shows</h2>
@@ -240,7 +243,10 @@
       <label class="row"><input id="npReminders" type="checkbox" style="width:auto"> Remind me before Going shows</label>
       <label class="fld" style="max-width:230px;margin-top:10px">Days before (0 = same day)<input id="npLead" type="number" min="0" max="7"></label>
       <label class="row" style="margin-top:10px"><input id="npNewShows" type="checkbox" style="width:auto"> Email me about new shows by followed artists near my cities</label>
+      <label class="row" style="margin-top:10px"><input id="npOnsale" type="checkbox" style="width:auto"> Email me when followed artists/venues go on sale</label>
+      <label class="fld" style="margin-top:10px;max-width:230px">New-show digest cadence<select id="npCadence"><option value="instant">Instant (hourly check)</option><option value="daily">Daily</option><option value="weekly">Weekly</option></select></label>
       <label class="fld" style="margin-top:10px">Artists to track (comma separated)<input id="npArtists" placeholder="e.g. Glass Harbor, Nightjar"></label>
+      <label class="fld" style="margin-top:10px">Venues to follow (comma separated)<input id="npVenues" placeholder="e.g. Neptune Theatre, Brooklyn Steel"></label>
       <label class="fld" style="margin-top:10px">Cities to watch (blank = your usual cities)<input id="npCities" placeholder="Seattle, Portland"></label>
       <p class="msg" id="npMsg"></p>
       <button id="npSave" class="primary" type="button">Save notification settings</button>
@@ -284,6 +290,13 @@ const TODAY = localKey(new Date());
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const clock = t => { if (!t) return ""; const [h, m] = t.split(":").map(Number); return `${h % 12 || 12}${m ? ":" + String(m).padStart(2, "0") : ""} ${h < 12 ? "AM" : "PM"}`; };
 const fmtDate = k => { const d = new Date(k + "T12:00"); return isNaN(d) ? k : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`; };
+const saleBadge = c => {
+  if (!c.onSaleStart) return "";
+  const ms = Date.parse(c.onSaleStart);
+  if (!Number.isFinite(ms)) return "";
+  const label = ms <= Date.now() ? "On sale now" : `On sale ${new Date(ms).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
+  return `<span class="badge">${esc(label)}</span>`;
+};
 
 let ME = null, CONCERTS = [], SHOWN = 80, PK = { src: "ticketmaster", results: [], picked: -1 };
 
@@ -402,7 +415,7 @@ function renderList() {
     return `<div class="concert">
       <div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
       <div class="main">
-        <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+        <div class="t">${(c.bands || []).length ? c.bands.map(b => `<button type="button" class="lnkbtn" data-artist="${esc(b)}">${esc(b)}</button>`).join(" / ") : esc(c.title || "Concert")}</div>
         ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
         <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
       </div>
@@ -418,22 +431,7 @@ function renderList() {
     await api(`/api/concerts/${b.dataset.del}`, { method: "DELETE" });
     await loadConcerts();
   });
-  $("list").querySelectorAll("[data-setlist]").forEach(b => b.onclick = async () => {
-    b.disabled = true; b.textContent = "Making playlist…";
-    $("listMsg").textContent = ""; $("listMsg").className = "msg";
-    const r = await api(`/api/concerts/${b.dataset.setlist}/setlist-playlist`, { method: "POST" });
-    if (r.ok) {
-      b.outerHTML = `<a href="${esc(r.data.playlistUrl)}" target="_blank" rel="noopener">Playlist ↗</a>`;
-      $("listMsg").textContent = `Setlist playlist ready — ${r.data.songCount} songs${r.data.reused ? " (already existed)" : ""}.`;
-      $("listMsg").className = "msg ok";
-    } else {
-      b.disabled = false; b.textContent = "Setlist";
-      const hint = r.data.code === "spotify_not_connected"
-        ? " Connect Spotify under “Recommended for you” above first."
-        : r.data.code === "spotify_reconnect_needed" ? " Reconnect Spotify (the button above Recommended lists will say so), then try again." : "";
-      $("listMsg").textContent = `${r.data.error || "Couldn’t make the playlist."}${hint}`;
-    }
-  });
+  wireSetlistButtons($("list"));
 }
 $("moreBtn").onclick = () => { SHOWN += 160; renderList(); };
 $("q").oninput = () => { SHOWN = 80; renderList(); };
@@ -632,10 +630,10 @@ async function loadRecommendations(refresh) {
     return `<div class="concert">
       <div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
       <div class="main">
-        <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+        <div class="t">${(c.bands || []).length ? c.bands.map(b => `<button type="button" class="lnkbtn" data-artist="${esc(b)}">${esc(b)}</button>`).join(" / ") : esc(c.title || "Concert")}</div>
         ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
         <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
-        <div>${(c.reasons || []).slice(0, 3).map(x => `<span class="badge">${esc(x)}</span>`).join(" ")}</div>
+        <div>${(c.reasons || []).slice(0, 3).map(x => `<span class="badge">${esc(x)}</span>`).join(" ")}${saleBadge(c) ? ` ${saleBadge(c)}` : ""}</div>
         <div class="row" style="margin-top:6px">
           <button type="button" data-dec="interested" data-rec="${i}" class="${c.decision === "interested" ? "seg-on" : ""}">Interested</button>
           <button type="button" data-dec="going" data-rec="${i}" class="${c.decision === "going" ? "seg-on" : ""}">Going</button>
@@ -659,6 +657,7 @@ $("recRefresh").onclick = () => loadRecommendations(true);
 
 // ---------- decisions (Interested / Going / Hide) + Discover browsing + My picks ----------
 let TASTE_CITIES = [];
+let PREFS = null;
 let DC = { shows: [], total: 0, offset: 0, loading: false };
 let NEAR_POS = null;
 async function ensureNearPos() {
@@ -701,12 +700,13 @@ function showCardHtml(c, innerExtra) {
   const d = new Date(c.date + "T12:00");
   const times = [c.doorsTime ? `Doors ${clock(c.doorsTime)}` : "", c.startTime ? `Show ${clock(c.startTime)}` : ""].filter(Boolean).join(" · ");
   const badges = [
+    saleBadge(c),
     c.genre ? `<span class="badge">${esc(c.genre)}</span>` : "",
     c.priceMin != null ? `<span class="badge">from ${esc(c.currency || "$")}${c.priceMin}</span>` : "",
   ].filter(Boolean).join(" ");
   return `<div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
     <div class="main">
-      <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+      <div class="t">${(c.bands || []).length ? c.bands.map(b => `<button type="button" class="lnkbtn" data-artist="${esc(b)}">${esc(b)}</button>`).join(" / ") : esc(c.title || "Concert")}</div>
       ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
       <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
       ${innerExtra || ""}
@@ -749,10 +749,11 @@ async function loadDiscover(reset) {
   DC.offset = DC.shows.length;
   populateGenres(r.data.genres);
   $("dcList").innerHTML = DC.shows.map((c, i) =>
-    `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}${(c.bands?.[0] || c.title) ? `<button type="button" data-track="${esc((c.bands || [])[0] || c.title)}">+ Track</button>` : ""}</div>`).join("")
+    `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}${(c.bands?.[0] || c.title) ? `<button type="button" data-track="${esc((c.bands || [])[0] || c.title)}">+ Track</button>` : ""}${c.venue ? `<button type="button" data-trackvenue="${esc(c.venue)}">+ Track venue</button>` : ""}</div>`).join("")
     || `<p class="sub">No upcoming shows match those filters${city ? ` near ${esc(city)}` : ""} — try a wider date range or another city.</p>`;
   $("dcList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(DC.shows[+b.dataset.dc], b));
   $("dcList").querySelectorAll("[data-track]").forEach(b => b.onclick = () => trackArtist(b.dataset.track));
+  $("dcList").querySelectorAll("[data-trackvenue]").forEach(b => b.onclick = () => trackVenue(b.dataset.trackvenue));
   $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${near ? " near you" : r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}${r.data.pagesFetched > 1 ? ` · ${r.data.pagesFetched} pages scanned` : ""}`;
   $("dcMore").classList.toggle("hidden", DC.shows.length >= DC.total);
 }
@@ -803,10 +804,14 @@ async function loadNotificationPrefs() {
   const r = await api("/api/notifications/prefs");
   if (!r.ok) return;
   const p = r.data;
+  PREFS = p;
   $("npReminders").checked = !!p.goingReminders;
   $("npLead").value = p.reminderLeadDays;
   $("npNewShows").checked = !!p.newShowAlerts;
+  $("npOnsale").checked = p.onsaleAlerts !== false;
+  $("npCadence").value = p.digestCadence || "daily";
   $("npArtists").value = (p.trackedArtists || []).join(", ");
+  $("npVenues").value = (p.trackedVenues || []).join(", ");
   $("npCities").value = (p.alertCities || []).join(", ");
   if (!p.mailConfigured) $("npHint").textContent += " (Email sending activates once the owner configures mail on the server — settings still save.)";
 }
@@ -815,33 +820,111 @@ $("npSave").onclick = async () => {
     method: "PUT",
     body: {
       goingReminders: $("npReminders").checked, reminderLeadDays: +$("npLead").value || 0,
-      newShowAlerts: $("npNewShows").checked, trackedArtists: $("npArtists").value, alertCities: $("npCities").value,
+      newShowAlerts: $("npNewShows").checked, onsaleAlerts: $("npOnsale").checked, digestCadence: $("npCadence").value,
+      trackedArtists: $("npArtists").value, trackedVenues: $("npVenues").value, alertCities: $("npCities").value,
     },
   });
   $("npMsg").textContent = r.ok ? "Saved." : (r.data.error || "Couldn’t save.");
   $("npMsg").className = r.ok ? "msg ok" : "msg";
-  if (r.ok) { $("npArtists").value = (r.data.trackedArtists || []).join(", "); $("npCities").value = (r.data.alertCities || []).join(", "); }
+  if (r.ok) { PREFS = r.data; $("npArtists").value = (r.data.trackedArtists || []).join(", "); $("npVenues").value = (r.data.trackedVenues || []).join(", "); $("npCities").value = (r.data.alertCities || []).join(", "); }
 };
-async function trackArtist(name) {
-  const r = await api("/api/notifications/prefs");
-  if (!r.ok) return;
-  const cur = r.data;
-  const norm = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
-  if ((cur.trackedArtists || []).some(a => norm(a) === norm(name))) { $("dcMsg").textContent = `Already tracking ${name}.`; return; }
-  const tracked = [...(cur.trackedArtists || []), name];
+const normName = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "");
+async function putPrefsFull(cur, mutate) {
+  const next = mutate({ ...cur });
   const put = await api("/api/notifications/prefs", {
     method: "PUT",
-    body: { goingReminders: cur.goingReminders, reminderLeadDays: cur.reminderLeadDays, newShowAlerts: true, trackedArtists: tracked, alertCities: cur.alertCities || [] },
+    body: {
+      goingReminders: next.goingReminders, reminderLeadDays: next.reminderLeadDays, newShowAlerts: true,
+      trackedArtists: next.trackedArtists || [], trackedVenues: next.trackedVenues || [],
+      digestCadence: next.digestCadence || "daily", onsaleAlerts: next.onsaleAlerts !== false,
+      alertCities: next.alertCities || [],
+    },
   });
+  if (put.ok) {
+    PREFS = put.data;
+    $("npArtists").value = (put.data.trackedArtists || []).join(", ");
+    $("npVenues").value = (put.data.trackedVenues || []).join(", ");
+    $("npNewShows").checked = true;
+  }
+  return put;
+}
+async function updateTracked(kind, name) {
+  const r = await api("/api/notifications/prefs");
+  if (!r.ok) return;
+  const field = kind === "venue" ? "trackedVenues" : "trackedArtists";
+  if ((r.data[field] || []).some(a => normName(a) === normName(name))) { $("dcMsg").textContent = `Already tracking ${name}.`; return; }
+  const put = await putPrefsFull(r.data, c => { c[field] = [...(c[field] || []), name]; return c; });
   if (put.ok) {
     $("dcMsg").textContent = `Tracking ${name} — new nearby shows will land by email.`;
     $("dcMsg").className = "msg ok";
-    $("npArtists").value = tracked.join(", ");
-    $("npNewShows").checked = true;
   } else {
-    $("dcMsg").textContent = put.data.error || "Couldn’t track that artist.";
+    $("dcMsg").textContent = put.data.error || `Couldn’t track that ${kind}.`;
   }
 }
+const trackArtist = name => updateTracked("artist", name);
+const trackVenue = name => updateTracked("venue", name);
+async function setArtistTracked(name, on) {
+  const r = await api("/api/notifications/prefs");
+  if (!r.ok) return;
+  const cur = r.data;
+  const list = (cur.trackedArtists || []).filter(a => normName(a) !== normName(name));
+  if (on) list.push(name);
+  await putPrefsFull(cur, c => { c.trackedArtists = list; return c; });
+}
+function wireSetlistButtons(scopeEl) {
+  const msgEl = scopeEl.querySelector(".setlist-msg") || $("listMsg");
+  scopeEl.querySelectorAll("[data-setlist]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Making playlist…";
+    msgEl.textContent = ""; msgEl.className = "msg";
+    const r = await api(`/api/concerts/${b.dataset.setlist}/setlist-playlist`, { method: "POST" });
+    if (r.ok) {
+      b.outerHTML = `<a href="${esc(r.data.playlistUrl)}" target="_blank" rel="noopener">Playlist ↗</a>`;
+      msgEl.textContent = `Setlist playlist ready — ${r.data.songCount} songs${r.data.reused ? " (already existed)" : ""}.`;
+      msgEl.className = "msg ok";
+    } else {
+      b.disabled = false; b.textContent = "Setlist";
+      const hint = r.data.code === "spotify_not_connected"
+        ? " Connect Spotify under “Recommended for you” above first."
+        : r.data.code === "spotify_reconnect_needed" ? " Reconnect Spotify (the button above Recommended lists will say so), then try again." : "";
+      msgEl.textContent = `${r.data.error || "Couldn’t make the playlist."}${hint}`;
+    }
+  });
+}
+// ---------- artist pages (tap any artist name) ----------
+let ARTIST_UP = [];
+async function openArtist(name) {
+  const view = $("artistView");
+  view.classList.remove("hidden");
+  view.innerHTML = `<p class="sub">Loading ${esc(name)}…</p>`;
+  view.scrollIntoView({ behavior: "smooth" });
+  const [mineR, upR] = await Promise.all([
+    api(`/api/concerts?q=${encodeURIComponent(name)}&limit=200`),
+    api(`/api/discover?q=${encodeURIComponent(name)}&segment=all&limit=50`),
+  ]);
+  const seen = mineR.data.concerts || [];
+  ARTIST_UP = upR.ok ? (upR.data.shows || []) : [];
+  const tracked = (PREFS?.trackedArtists || []).some(a => normName(a) === normName(name));
+  view.innerHTML = `
+    <div class="row"><h2 style="margin:0">${esc(name)}</h2><span class="grow"></span>
+      <button type="button" id="artistTrack">${tracked ? "Tracking ✓ — tap to unfollow" : "+ Track artist"}</button>
+      <button type="button" id="artistBack">Back</button></div>
+    <h3>Upcoming${upR.ok ? "" : " (browse unavailable right now)"}</h3>
+    <div>${ARTIST_UP.map((c, i) => `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-ai="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}</div>`).join("") || `<p class="sub">No upcoming shows listed.</p>`}</div>
+    <h3>You’ve seen them (${seen.length})</h3>
+    <div>${seen.map(c => {
+      const d = new Date(c.date + "T12:00");
+      return `<div class="concert"><div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div><div class="main"><div class="t">${esc((c.bands || []).join(" / ") || c.title || "")}</div><div class="w">${esc([c.venue, c.place].filter(Boolean).join(" · "))}</div></div>${c.date < TODAY ? `<button type="button" data-setlist="${c.id}">Setlist</button>` : ""}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}</div>`;
+    }).join("") || `<p class="sub">Not in your concerts yet.</p>`}</div>
+    <p class="msg setlist-msg" id="artistMsg"></p>`;
+  $("artistBack").onclick = () => view.classList.add("hidden");
+  $("artistTrack").onclick = async () => { await setArtistTracked(name, !tracked); openArtist(name); };
+  view.querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(ARTIST_UP[+b.dataset.ai], b));
+  wireSetlistButtons(view);
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-artist]");
+  if (b) { e.preventDefault(); openArtist(b.dataset.artist); }
+});
 
 // ---------- connected calendar (paste a secret iCal link; syncs hourly + on demand) ----------
 async function loadCalendar() {

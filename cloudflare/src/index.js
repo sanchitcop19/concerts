@@ -109,6 +109,7 @@ function normalizeCandidate(input) {
     startTime: hhmm(input.startTime || input.startT || ""),
     doorsTime: hhmm(input.doorsTime || input.doorsT || ""),
     status, image: httpsUrl(String(input.image || "").trim()),
+    onSaleStart: /^\d{4}-\d{2}-\d{2}T/.test(String(input.onSaleStart || "")) ? String(input.onSaleStart) : "",
   };
 }
 function doorsFromText(text, startT) {
@@ -146,7 +147,7 @@ function mapTicketmasterEvent(ev) {
   return normalizeCandidate({
     source: "ticketmaster", externalId: ev.id || "", dateKey, startT, doorsT, bands,
     title: ev.name && !bands.includes(ev.name) ? ev.name : "", venue: v.name || "", city, state, country,
-    url: httpsUrl(ev.url), image: img?.url || "",
+    url: httpsUrl(ev.url), image: img?.url || "", onSaleStart: ev.sales?.public?.startDateTime || "",
     status: code === "cancelled" ? "cancelled" : dateKey > todayKey() ? "upcoming" : "past",
   });
 }
@@ -194,7 +195,7 @@ function buildICS(concerts) {
     if (!isValidDateKey(c.date)) continue;
     const [y, mo, da] = c.date.split("-").map(Number);
     const bands = c.bands || [];
-    const summary = [bands.join(" / ") || c.title || "Concert", c.venue ? `@ ${c.venue}` : ""].join(" ").trim();
+    const summary = `${c.calendarPrefix ? `${c.calendarPrefix} ` : ""}${[bands.join(" / ") || c.title || "Concert", c.venue ? `@ ${c.venue}` : ""].join(" ").trim()}`;
     lines.push("BEGIN:VEVENT", `UID:${c.id}@stubs.app`, `SUMMARY:${escICS(summary)}`);
     if (c.startTime) {
       const [h, mi] = c.startTime.split(":").map(Number);
@@ -272,8 +273,9 @@ const q = {
   decGoingUsers: "SELECT DISTINCT user_id FROM show_decisions WHERE decision = 'going'",
   prefGet: "SELECT * FROM notification_prefs WHERE user_id = ?",
   prefAll: "SELECT * FROM notification_prefs",
-  prefPut: "INSERT INTO notification_prefs (user_id,going_reminders,reminder_lead_days,new_show_alerts,tracked_artists,alert_cities,last_checked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET going_reminders = excluded.going_reminders, reminder_lead_days = excluded.reminder_lead_days, new_show_alerts = excluded.new_show_alerts, tracked_artists = excluded.tracked_artists, alert_cities = excluded.alert_cities, updated_at = excluded.updated_at",
+  prefPut: "INSERT INTO notification_prefs (user_id,going_reminders,reminder_lead_days,new_show_alerts,tracked_artists,tracked_venues,digest_cadence,onsale_alerts,alert_cities,last_checked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET going_reminders = excluded.going_reminders, reminder_lead_days = excluded.reminder_lead_days, new_show_alerts = excluded.new_show_alerts, tracked_artists = excluded.tracked_artists, tracked_venues = excluded.tracked_venues, digest_cadence = excluded.digest_cadence, onsale_alerts = excluded.onsale_alerts, alert_cities = excluded.alert_cities, updated_at = excluded.updated_at",
   prefTouch: "INSERT INTO notification_prefs (user_id,going_reminders,reminder_lead_days,new_show_alerts,tracked_artists,alert_cities,last_checked_at,created_at,updated_at) VALUES (?,1,1,1,'[]','[]',?,?,?) ON CONFLICT(user_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, updated_at = excluded.updated_at",
+  prefTouchOnsale: "INSERT INTO notification_prefs (user_id,going_reminders,reminder_lead_days,new_show_alerts,tracked_artists,alert_cities,last_onsale_checked_at,created_at,updated_at) VALUES (?,1,1,1,'[]','[]',?,?,?) ON CONFLICT(user_id) DO UPDATE SET last_onsale_checked_at = excluded.last_onsale_checked_at, updated_at = excluded.updated_at",
   notifGet: "SELECT sent_at FROM notifications_sent WHERE user_id = ? AND dedupe_key = ?",
   notifPut: "INSERT INTO notifications_sent (user_id,dedupe_key,kind,sent_at) VALUES (?,?,?,?)",
   allUsers: "SELECT id, email FROM users ORDER BY created_at LIMIT 200",
@@ -1131,12 +1133,14 @@ async function handleDiscover(request, env, user, url) {
 // ---------- notification preferences + new-show alerts ----------
 async function getPrefs(db, userId) {
   const row = await first(db, q.prefGet, userId);
-  if (!row) return { goingReminders: true, reminderLeadDays: 1, newShowAlerts: true, trackedArtists: [], alertCities: [], lastCheckedAt: 0 };
+  if (!row) return { goingReminders: true, reminderLeadDays: 1, newShowAlerts: true, trackedArtists: [], trackedVenues: [], digestCadence: "daily", onsaleAlerts: true, alertCities: [], lastCheckedAt: 0, lastOnsaleCheckedAt: 0 };
   const parse = (s, d) => { try { return JSON.parse(s || "") || d; } catch (e) { return d; } };
   return {
     goingReminders: row.going_reminders !== 0, reminderLeadDays: row.reminder_lead_days ?? 1,
     newShowAlerts: row.new_show_alerts !== 0, trackedArtists: parse(row.tracked_artists, []),
-    alertCities: parse(row.alert_cities, []), lastCheckedAt: row.last_checked_at || 0,
+    trackedVenues: parse(row.tracked_venues, []), digestCadence: row.digest_cadence || "daily",
+    onsaleAlerts: row.onsale_alerts !== 0,
+    alertCities: parse(row.alert_cities, []), lastCheckedAt: row.last_checked_at || 0, lastOnsaleCheckedAt: row.last_onsale_checked_at || 0,
   };
 }
 const cleanList = (v, max) => {
@@ -1162,18 +1166,24 @@ async function handlePutPrefs(request, env, user) {
   const current = await getPrefs(env.DB, user.id);
   const lead = body.reminderLeadDays === undefined ? current.reminderLeadDays : Number(body.reminderLeadDays);
   if (!Number.isInteger(lead) || lead < 0 || lead > 7) return err(request, env, 400, "Reminder lead days must be a whole number from 0 to 7.");
+  const cadence = body.digestCadence === undefined ? current.digestCadence : String(body.digestCadence);
+  if (!["instant", "daily", "weekly"].includes(cadence)) return err(request, env, 400, "Digest cadence must be instant, daily, or weekly.");
   const prefs = {
     goingReminders: body.goingReminders === undefined ? current.goingReminders : !!body.goingReminders,
     reminderLeadDays: lead,
     newShowAlerts: body.newShowAlerts === undefined ? current.newShowAlerts : !!body.newShowAlerts,
     trackedArtists: cleanList(body.trackedArtists ?? current.trackedArtists, 20),
+    trackedVenues: cleanList(body.trackedVenues ?? current.trackedVenues, 20),
+    digestCadence: cadence,
+    onsaleAlerts: body.onsaleAlerts === undefined ? current.onsaleAlerts : !!body.onsaleAlerts,
     alertCities: cleanList(body.alertCities ?? current.alertCities, 10),
   };
   const t = now();
   const existing = await first(env.DB, q.prefGet, user.id);
   await run(env.DB, q.prefPut, user.id, prefs.goingReminders ? 1 : 0, lead, prefs.newShowAlerts ? 1 : 0,
-    JSON.stringify(prefs.trackedArtists), JSON.stringify(prefs.alertCities), current.lastCheckedAt || null, existing?.created_at || t, t);
-  return respond(request, env, { ...prefs, lastCheckedAt: current.lastCheckedAt || 0, mailConfigured: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
+    JSON.stringify(prefs.trackedArtists), JSON.stringify(prefs.trackedVenues), prefs.digestCadence, prefs.onsaleAlerts ? 1 : 0,
+    JSON.stringify(prefs.alertCities), current.lastCheckedAt || null, existing?.created_at || t, t);
+  return respond(request, env, { ...prefs, lastCheckedAt: current.lastCheckedAt || 0, lastOnsaleCheckedAt: current.lastOnsaleCheckedAt || 0, mailConfigured: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
 }
 async function sendNewShowAlerts(env) {
   if (!env.TICKETMASTER_API_KEY || !env.RESEND_API_KEY || !env.MAIL_FROM) return;
@@ -1181,7 +1191,8 @@ async function sendNewShowAlerts(env) {
   for (const user of users) {
     const prefs = await getPrefs(env.DB, user.id);
     if (!prefs.newShowAlerts) continue;
-    if (prefs.lastCheckedAt && now() - prefs.lastCheckedAt < 20 * 3600_000) continue;
+    const gateMs = (prefs.digestCadence === "instant" ? 1 : prefs.digestCadence === "weekly" ? 156 : 20) * 3600_000;
+    if (prefs.lastCheckedAt && now() - prefs.lastCheckedAt < gateMs) continue;
     const taste = await computeTaste(env.DB, user.id);
     const cityNames = prefs.alertCities.length ? prefs.alertCities : taste.cities;
     if (!cityNames.length) { await touchPrefs(env, user.id); continue; }
@@ -1217,6 +1228,28 @@ async function sendNewShowAlerts(env) {
         alerts.push({ ...cand, seedName: seed });
       }
     }
+    for (const venueName of prefs.trackedVenues || []) {
+      const p = new URLSearchParams({
+        apikey: env.TICKETMASTER_API_KEY, keyword: venueName, size: "20", sort: "date,asc",
+        startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
+      });
+      const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+      if (!upstream?.ok) continue;
+      const j = await upstream.json().catch(() => ({}));
+      for (const ev of j._embedded?.events || []) {
+        const cand = mapTicketmasterEvent(ev);
+        if (!cand || cand.status === "cancelled") continue;
+        const nv = normKey(cand.venue), tv = normKey(venueName);
+        if (!nv || !(nv === tv || nv.includes(tv) || tv.includes(nv))) continue;
+        if (!cityKeys.has(normKey(cand.city))) continue;
+        const key = cand.externalId || dedupeKey(cand);
+        if (alertIds.has(key) || isSaved(cand)) continue;
+        if (decisionsMap.get(identityKeyOf(cand))?.decision === "hidden") continue;
+        if (await first(env.DB, q.notifGet, user.id, `newshow:${key}`)) continue;
+        alertIds.add(key);
+        alerts.push({ ...cand, seedName: venueName });
+      }
+    }
     alerts.sort((a, b) => a.date.localeCompare(b.date));
     if (alerts.length) {
       const shown = alerts.slice(0, 10);
@@ -1229,6 +1262,74 @@ async function sendNewShowAlerts(env) {
       if (sent) for (const c of shown) await run(env.DB, q.notifPut, user.id, `newshow:${c.externalId || dedupeKey(c)}`, "new_show", now()).catch(() => {});
     }
     await touchPrefs(env, user.id);
+  }
+}
+async function touchOnsale(env, userId) {
+  const t = now();
+  await run(env.DB, q.prefTouchOnsale, userId, t, t, t).catch(() => {});
+}
+async function sendOnsaleAlerts(env) {
+  if (!env.TICKETMASTER_API_KEY || !env.RESEND_API_KEY || !env.MAIL_FROM) return;
+  const users = await all(env.DB, q.allUsers);
+  for (const user of users) {
+    const prefs = await getPrefs(env.DB, user.id);
+    if (!prefs.onsaleAlerts) continue;
+    if (prefs.lastOnsaleCheckedAt && now() - prefs.lastOnsaleCheckedAt < 3 * 3600_000) continue;
+    const taste = await computeTaste(env.DB, user.id);
+    const cityNames = prefs.alertCities.length ? prefs.alertCities : taste.cities;
+    if (!cityNames.length) { await touchOnsale(env, user.id); continue; }
+    const cityKeys = new Set(cityNames.map(normKey));
+    const seeds = [], seen = new Set();
+    const addSeed = n => { const k = normKey(n); if (!k || seen.has(k) || seeds.length >= 8) return; seen.add(k); seeds.push(String(n)); };
+    prefs.trackedArtists.forEach(addSeed);
+    const spotRow = await first(env.DB, q.spotGet, user.id).catch(() => null);
+    if (spotRow) { try { (JSON.parse(spotRow.top_artists || "[]") || []).forEach(a => addSeed(a.name)); } catch (e) { /* ignore */ } }
+    taste.topArtists.forEach(a => addSeed(a.name));
+    const decisionsMap = await loadDecisions(env.DB, user.id);
+    const isSaved = makeSavedChecker(taste.concerts);
+    const alerts = [], ids = new Set();
+    const consider = async cand => {
+      if (!cand || cand.status === "cancelled") return;
+      if (!cityKeys.has(normKey(cand.city))) return;
+      const saleMs = Date.parse(cand.onSaleStart || "");
+      if (!Number.isFinite(saleMs) || saleMs < now() - 3600_000 || saleMs > now() + 36 * 3600_000) return;
+      const key = cand.externalId || dedupeKey(cand);
+      if (ids.has(key) || isSaved(cand)) return;
+      if (decisionsMap.get(identityKeyOf(cand))?.decision === "hidden") return;
+      if (await first(env.DB, q.notifGet, user.id, `onsale:${key}`)) return;
+      ids.add(key);
+      alerts.push({ ...cand, saleMs });
+    };
+    const from = todayKey(), to = new Date(Date.now() + 180 * 864e5).toISOString().slice(0, 10);
+    const tmSearch = async keyword => {
+      const p = new URLSearchParams({
+        apikey: env.TICKETMASTER_API_KEY, keyword, size: "10", sort: "date,asc",
+        startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
+      });
+      const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+      if (!upstream?.ok) return [];
+      const j = await upstream.json().catch(() => ({}));
+      return (j._embedded?.events || []).map(mapTicketmasterEvent).filter(Boolean);
+    };
+    for (const seed of seeds) for (const cand of await tmSearch(seed)) await consider(cand);
+    for (const venueName of prefs.trackedVenues || []) {
+      for (const cand of await tmSearch(venueName)) {
+        const nv = normKey(cand.venue), tv = normKey(venueName);
+        if (nv && (nv === tv || nv.includes(tv) || tv.includes(nv))) await consider(cand);
+      }
+    }
+    alerts.sort((a, b) => a.saleMs - b.saleMs);
+    if (alerts.length) {
+      const shown = alerts.slice(0, 10);
+      const lines = shown.map(c => `${(c.bands || []).join(" / ") || c.title}${c.venue ? ` @ ${c.venue}` : ""} — on sale ${new Date(c.saleMs).toLocaleString("en-US")}, show ${c.date}${c.url ? `\n${c.url}` : ""}`);
+      const heads = [...new Set(shown.map(c => (c.bands || [])[0] || c.title))].slice(0, 3).join(", ");
+      const sent = await sendEmail(env, {
+        to: user.email, subject: `On sale soon: ${heads}${shown.length > 3 ? "…" : ""}`,
+        text: `These upcoming shows go on sale within the next day or so, near ${cityNames.join(", ")}:\n\n${lines.join("\n\n")}\n\n— Stubs (change this in Notification settings)`,
+      });
+      if (sent) for (const c of shown) await run(env.DB, q.notifPut, user.id, `onsale:${c.externalId || dedupeKey(c)}`, "onsale", now()).catch(() => {});
+    }
+    await touchOnsale(env, user.id);
   }
 }
 async function sendGoingReminders(env) {
@@ -1597,8 +1698,19 @@ export default {
         const user = await first(env.DB, q.userByFeed, decodeURIComponent(feedMatch[1]));
         if (!user) return err(request, env, 404, "No such calendar feed.");
         const mine = (await listUserConcerts(env.DB, user.id))
-          .filter(c => c.status !== "cancelled" && c.date >= todayKey()).reverse();
-        return respond(request, env, buildICS(mine), 200, { "Content-Type": "text/calendar; charset=utf-8", "Content-Disposition": 'attachment; filename="stubs.ics"' });
+          .filter(c => c.status !== "cancelled" && c.date >= todayKey());
+        const decisionsMap = await loadDecisions(env.DB, user.id);
+        const mineKeys = new Set(mine.map(c => identityKeyOf(c)));
+        const mineDedupe = new Set(mine.map(dedupeKey));
+        const interested = [];
+        for (const [identity, d] of decisionsMap) {
+          if (d.decision !== "interested") continue;
+          const s = d.snapshot || {};
+          if (!s.date || s.date < todayKey() || mineKeys.has(identity) || mineDedupe.has(dedupeKey(s))) continue;
+          interested.push({ ...s, id: `interested-${identity}`, calendarPrefix: "Interested:" });
+        }
+        const combined = [...mine, ...interested].sort((a, b) => a.date.localeCompare(b.date));
+        return respond(request, env, buildICS(combined), 200, { "Content-Type": "text/calendar; charset=utf-8", "Content-Disposition": 'attachment; filename="stubs.ics"' });
       }
       const publicMatch = path.match(/^\/api\/public\/([^/]+)$/);
       if (method === "GET" && publicMatch) {
@@ -1767,6 +1879,7 @@ export default {
       if (env.RESEND_API_KEY && env.MAIL_FROM) {
         await sendGoingReminders(env).catch(e => console.error("reminders failed", e));
         await sendNewShowAlerts(env).catch(e => console.error("new-show alerts failed", e));
+        await sendOnsaleAlerts(env).catch(e => console.error("onsale alerts failed", e));
       }
     })());
   },

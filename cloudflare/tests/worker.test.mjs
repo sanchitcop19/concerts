@@ -103,12 +103,16 @@ class FakeDB {
       if (i >= 0) this.decisions[i] = { ...this.decisions[i], ...row, created_at: this.decisions[i].created_at }; else this.decisions.push(row);
     } else if (s.startsWith("delete from show_decisions")) {
       this.decisions = this.decisions.filter(r => !(r.user_id === a[0] && r.identity_key === a[1]));
+    } else if (s.startsWith("insert into notification_prefs") && s.includes("last_onsale_checked_at")) {
+      const row = this.prefs.find(r => r.user_id === a[0]);
+      if (row) { row.last_onsale_checked_at = a[1]; row.updated_at = a[3]; }
+      else this.prefs.push({ user_id: a[0], going_reminders: 1, reminder_lead_days: 1, new_show_alerts: 1, tracked_artists: "[]", tracked_venues: "[]", digest_cadence: "daily", onsale_alerts: 1, alert_cities: "[]", last_checked_at: null, last_onsale_checked_at: a[1], created_at: a[2], updated_at: a[3] });
     } else if (s.startsWith("insert into notification_prefs") && a.length === 4) {
       const row = this.prefs.find(r => r.user_id === a[0]);
       if (row) { row.last_checked_at = a[1]; row.updated_at = a[3]; }
       else this.prefs.push({ user_id: a[0], going_reminders: 1, reminder_lead_days: 1, new_show_alerts: 1, tracked_artists: "[]", alert_cities: "[]", last_checked_at: a[1], created_at: a[2], updated_at: a[3] });
     } else if (s.startsWith("insert into notification_prefs")) {
-      const keys = ["user_id", "going_reminders", "reminder_lead_days", "new_show_alerts", "tracked_artists", "alert_cities", "last_checked_at", "created_at", "updated_at"];
+      const keys = ["user_id", "going_reminders", "reminder_lead_days", "new_show_alerts", "tracked_artists", "tracked_venues", "digest_cadence", "onsale_alerts", "alert_cities", "last_checked_at", "created_at", "updated_at"];
       const row = Object.fromEntries(keys.map((k, i) => [k, a[i]]));
       const i = this.prefs.findIndex(r => r.user_id === a[0]);
       if (i >= 0) this.prefs[i] = { ...this.prefs[i], ...row, created_at: this.prefs[i].created_at }; else this.prefs.push(row);
@@ -924,6 +928,79 @@ test("discover coverage: pagination, metro radius, all segments, songkick merge"
     assert.ok(!musicOnly.some(s => s.venue === "Public Theater"), "arts venue filtered out by segment=Music");
     assert.ok(musicOnly.some(s => s.venue === "Secret Club"));
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("venue follows, onsale alerts, cadence prefs, interested in calendar feed", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", RESEND_API_KEY: "re_x", MAIL_FROM: "Stubs <noreply@example.com>" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  await call("/api/concerts", { method: "POST", cookie, body: { date: "2024-01-10", bands: ["Glass Harbor"], venue: "Hall A", city: "Seattle" } });
+
+  res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { trackedVenues: ["Secret Club"], digestCadence: "monthly" } });
+  assert.equal(res.status, 400);
+  res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { trackedVenues: ["Secret Club"], digestCadence: "weekly" } });
+  assert.equal(res.status, 200);
+  let prefs = (await res.json());
+  assert.deepEqual(prefs.trackedVenues, ["Secret Club"]);
+  assert.equal(prefs.digestCadence, "weekly");
+  assert.equal(prefs.onsaleAlerts, true);
+
+  const tmEv = (id, name, date, venue, saleStart = "") => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    sales: { public: { startDateTime: saleStart } },
+    _embedded: {
+      venues: [{ name: venue, city: { name: "Seattle" }, state: { name: "Washington" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  const saleSoon = new Date(Date.now() + 6 * 3600e3).toISOString();
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes("api.resend.com")) { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200 }; }
+    if (u.includes("app.ticketmaster.com")) {
+      const kw = new URL(u).searchParams.get("keyword");
+      const events = kw === "Secret Club" ? [tmEv("tm-venue1", "Venue Band", futureKey(10), "Secret Club", new Date(Date.now() + 10 * 864e5).toISOString())]
+        : kw === "Glass Harbor" ? [tmEv("tm-onsale", "Glass Harbor", futureKey(20), "Neptune Theatre", saleSoon)]
+        : [];
+      return { ok: true, status: 200, json: async () => ({ _embedded: { events } }) };
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  const runCron = async () => {
+    const c = { promises: [], waitUntil(p) { this.promises.push(p); } };
+    await worker.scheduled({}, env, c);
+    await Promise.all(c.promises);
+  };
+  try {
+    await runCron();
+    const digest = sent.find(m => m.subject.startsWith("New shows"));
+    const onsale = sent.find(m => m.subject.startsWith("On sale soon"));
+    assert.ok(digest, "venue-follow digest sent");
+    assert.match(digest.text, /Venue Band/);
+    assert.match(digest.text, /Secret Club/);
+    assert.ok(onsale, "onsale alert sent");
+    assert.match(onsale.text, /Glass Harbor/);
+    assert.match(onsale.text, /on sale/i);
+    assert.equal(sent.length, 2);
+    await runCron(); // cadence + onsale gates hold
+    assert.equal(sent.length, 2);
+  } finally { globalThis.fetch = realFetch; }
+
+  // Interested picks show up in the calendar feed, prefixed; Going shows are plain concerts
+  await call("/api/concerts", { method: "POST", cookie, body: { date: futureKey(5), bands: ["Going Band"], venue: "Big Hall", city: "Seattle" } });
+  await call("/api/decisions", { method: "PUT", cookie, body: { candidate: { date: futureKey(6), bands: ["Interested Band"], venue: "Club", city: "Seattle", source: "ticketmaster", externalId: "tm-int1" }, decision: "interested" } });
+  res = await call("/api/auth/me", { cookie });
+  const feedPath = (await res.json()).feedPath;
+  res = await call(feedPath);
+  const ics = await res.text();
+  assert.match(ics, /SUMMARY:Interested: Interested Band/);
+  assert.match(ics, /SUMMARY:Going Band/);
+  assert.ok(!ics.includes("Interested: Going Band"));
 });
 
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {

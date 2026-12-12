@@ -40,8 +40,12 @@ CREATE TABLE IF NOT EXISTS notification_prefs (
   reminder_lead_days INTEGER NOT NULL DEFAULT 1,
   new_show_alerts INTEGER NOT NULL DEFAULT 1,
   tracked_artists TEXT NOT NULL DEFAULT '[]',
+  tracked_venues TEXT NOT NULL DEFAULT '[]',
+  digest_cadence TEXT NOT NULL DEFAULT 'daily',
+  onsale_alerts INTEGER NOT NULL DEFAULT 1,
   alert_cities TEXT NOT NULL DEFAULT '[]',
   last_checked_at INTEGER,
+  last_onsale_checked_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
