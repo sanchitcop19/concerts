@@ -1072,6 +1072,77 @@ test("cloudflare email binding is preferred over resend", async () => {
   assert.equal((await res.json()).user.email, "cf@example.com");
 });
 
+test("unified search merges sources, attraction fallback, then musicbrainz fallback", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SEATGEEK_CLIENT_ID: "sgid", SETLISTFM_API_KEY: "sfkey" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+
+  const tmEv = (id, name, date, venue) => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    _embedded: {
+      venues: [{ name: venue, city: { name: "Seattle" }, state: { name: "Washington" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  const sgEv = (id, band, date, venue) => ({
+    id, title: band, short_title: band, datetime_local: `${date}T20:00:00`, time_tbd: false,
+    url: `https://seatgeek.com/${id}`, venue: { name: venue, city: "Seattle", state: "WA", country: "US" },
+    performers: [{ name: band, primary: true }], taxonomies: [{ name: "concert" }], stats: {},
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    const parsed = new URL(u);
+    if (u.includes("app.ticketmaster.com/discovery/v2/attractions.json")) {
+      return { ok: true, status: 200, json: async () => ({ _embedded: { attractions: [{ id: "attr1", name: "Obscure Band" }] } }) };
+    }
+    if (u.includes("app.ticketmaster.com/discovery/v2/events.json")) {
+      if (parsed.searchParams.get("attractionId") === "attr1") return { ok: true, status: 200, json: async () => ({ _embedded: { events: [tmEv("tm-obscure", "Obscure Band", "2019-05-17", "Neptune Theatre")] } }) };
+      const kw = parsed.searchParams.get("keyword");
+      if (kw === "Glass Harbor") return { ok: true, status: 200, json: async () => ({ _embedded: { events: [tmEv("tm-glass", "Glass Harbor", futureKey(10), "Neptune Theatre")] } }) };
+      return { ok: true, status: 200, json: async () => ({ _embedded: { events: [] } }) };
+    }
+    if (u.includes("api.seatgeek.com")) {
+      const q = parsed.searchParams.get("q") || "";
+      const evs = q.includes("Glass") ? [sgEv(777, "Glass Harbor", futureKey(10), "Neptune Theatre")] : [];
+      return { ok: true, status: 200, json: async () => ({ events: evs }) };
+    }
+    if (u.includes("api.setlist.fm")) return { ok: true, status: 200, json: async () => ({ setlist: [] }) };
+    if (u.includes("musicbrainz.org")) return { ok: true, status: 200, json: async () => ({ events: [{
+      id: "mb1", name: "Glass Harbor", date: "2019-05-17", time: "20:00:00", area: { name: "Seattle" },
+      relations: [{ type: "artist", artist: { name: "Glass Harbor" } }, { type: "venue", venue: { name: "Neptune Theatre" } }],
+    }] }) };
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    // TM keyword search misses, attraction lookup finds it
+    res = await call("/api/search/all?q=Obscure%20Band", { cookie });
+    assert.equal(res.status, 200);
+    let body = await res.json();
+    assert.equal(body.fallbackUsed, false);
+    assert.equal(body.results[0].source, "ticketmaster");
+    assert.deepEqual(body.results[0].bands, ["Obscure Band"]);
+
+    // TM + SeatGeek same show collapses to one (Ticketmaster kept)
+    res = await call("/api/search/all?q=Glass%20Harbor", { cookie });
+    body = await res.json();
+    assert.equal(body.results.length, 1);
+    assert.equal(body.results[0].source, "ticketmaster");
+
+    // nothing anywhere -> MusicBrainz past-show fallback
+    res = await call("/api/search/all?q=No%20Such%20Act", { cookie });
+    body = await res.json();
+    assert.equal(body.fallbackUsed, true);
+    assert.equal(body.results[0].source, "musicbrainz");
+    assert.deepEqual(body.results[0].bands, ["Glass Harbor"]);
+    assert.equal(body.results[0].venue, "Neptune Theatre");
+    assert.equal(body.results[0].date, "2019-05-17");
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {
   const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "test-tm-key" };
   const ctx = { waitUntil() {} };

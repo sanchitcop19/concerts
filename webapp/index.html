@@ -159,7 +159,8 @@
     <div id="addPanel" class="card hidden">
       <h2 style="margin-top:0">Find a show you were at</h2>
       <div class="row" id="srcSeg">
-        <button type="button" data-src="ticketmaster" class="seg-on">Ticketmaster</button>
+        <button type="button" data-src="all" class="seg-on">All sources</button>
+        <button type="button" data-src="ticketmaster">Ticketmaster</button>
         <button type="button" data-src="songkick">Songkick</button>
         <button type="button" data-src="seatgeek">SeatGeek</button>
         <button type="button" data-src="predicthq">PredictHQ</button>
@@ -300,7 +301,8 @@ const saleBadge = c => {
   return `<span class="badge">${esc(label)}</span>`;
 };
 
-let ME = null, CONCERTS = [], SHOWN = 80, PK = { src: "ticketmaster", results: [], picked: -1 };
+let ME = null, CONCERTS = [], SHOWN = 80, PK = { src: "all", results: [], picked: -1 };
+const SOURCE_PRETTY = { ticketmaster: "Ticketmaster", songkick: "Songkick", seatgeek: "SeatGeek", predicthq: "PredictHQ", setlistfm: "setlist.fm", musicbrainz: "MusicBrainz" };
 
 // ---------- auth (one form: logs in existing users, creates accounts otherwise) ----------
 $("authGo").onclick = async () => {
@@ -458,7 +460,7 @@ function renderResults() {
     return `<label class="res"><input type="radio" name="pkPick" value="${i}" style="width:auto">
       <span><b>${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}</b><br>
       ${esc((c.bands || []).join(" / ") || c.title || "")}<br>
-      <span class="sub">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</span></span>
+      <span class="sub">${esc([c.venue, c.place, times, SOURCE_PRETTY[c.source] || c.source].filter(Boolean).join(" · "))}</span></span>
       ${c.image ? `<img src="${esc(c.image)}" alt="" loading="lazy">` : ""}</label>`;
   }).join("") || `<p class="sub">No shows found — try a wider date range.</p>`;
   $("pkAdd").disabled = PK.picked < 0;
@@ -476,6 +478,7 @@ $("pkGo").onclick = async () => {
   btn.disabled = false; btn.textContent = "Search";
   if (!r.ok) { $("pkMsg").textContent = r.data.error || "Search failed."; PK.results = []; PK.picked = -1; $("pkResults").innerHTML = ""; $("pkAdd").disabled = true; return; }
   PK.results = r.data.results || []; PK.picked = -1; renderResults();
+  if (r.data.fallbackUsed) { $("pkMsg").textContent = "No matches in the main sources — showing past shows from the fallback archive (setlist.fm/MusicBrainz)."; $("pkMsg").className = "msg ok"; }
 };
 $("pkQ").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("pkGo").click(); } });
 $("pkAdd").onclick = async () => {

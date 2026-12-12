@@ -1775,6 +1775,141 @@ async function insertConcert(db, userId, c) {
   await run(db, q.insertConcert, row.id, userId, row.dedupe_key, ...concertParams(userId, c), t, t);
   return rowToConcert((await first(db, q.concertById, row.id, userId)) || row);
 }
+async function tmSearchMapped(env, { q, from, to, size }) {
+  const p = new URLSearchParams({ apikey: env.TICKETMASTER_API_KEY, keyword: q, size: String(size), sort: "date,asc" });
+  if (from) p.set("startDateTime", `${from}T00:00:00Z`);
+  if (to) p.set("endDateTime", `${to}T23:59:59Z`);
+  const r = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+  if (!r?.ok) throw Object.assign(new Error(`Ticketmaster HTTP ${r?.status || "network"}`), { status: r?.status || 502 });
+  const j = await r.json().catch(() => ({}));
+  let events = (j._embedded?.events || []).map(mapTicketmasterEvent).filter(Boolean);
+  if (!events.length) {
+    // Attraction fallback: keyword event search misses renamed/variant artist names.
+    const ap = new URLSearchParams({ apikey: env.TICKETMASTER_API_KEY, keyword: q, size: "5" });
+    const ar = await fetch(`https://app.ticketmaster.com/discovery/v2/attractions.json?${ap}`).catch(() => null);
+    if (ar?.ok) {
+      const aj = await ar.json().catch(() => ({}));
+      const attrs = aj._embedded?.attractions || [];
+      const attr = attrs.find(a => normKey(a.name) && (normKey(a.name).includes(normKey(q)) || normKey(q).includes(normKey(a.name))));
+      if (attr?.id) {
+        const ep = new URLSearchParams({ apikey: env.TICKETMASTER_API_KEY, attractionId: attr.id, size: String(size), sort: "date,asc" });
+        if (from) ep.set("startDateTime", `${from}T00:00:00Z`);
+        if (to) ep.set("endDateTime", `${to}T23:59:59Z`);
+        const er = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${ep}`).catch(() => null);
+        if (er?.ok) {
+          const ej = await er.json().catch(() => ({}));
+          events = (ej._embedded?.events || []).map(mapTicketmasterEvent).filter(Boolean);
+        }
+      }
+    }
+  }
+  return events;
+}
+async function sgSearchMapped(env, { q, from, to, size }) {
+  const p = new URLSearchParams({ client_id: env.SEATGEEK_CLIENT_ID, q, per_page: String(size), page: "1", sort: "datetime_utc.asc", "taxonomies.name": "concert" });
+  if (from) p.set("datetime_utc.gte", `${from}T00:00:00Z`);
+  if (to) p.set("datetime_utc.lte", `${to}T23:59:59Z`);
+  const r = await fetch(`https://api.seatgeek.com/2/events?${p}`).catch(() => null);
+  if (!r?.ok) throw new Error(`SeatGeek HTTP ${r?.status || "network"}`);
+  const j = await r.json().catch(() => ({}));
+  return (j.events || []).map(mapSeatgeekEvent).filter(Boolean);
+}
+async function phqSearchMapped(env, { q, from, to, size }) {
+  const p = new URLSearchParams({ category: "concerts", q, limit: String(size), sort: "start.asc" });
+  if (from) p.set("active.gte", from);
+  if (to) p.set("active.lte", to);
+  const r = await fetch(`https://api.predicthq.com/v1/events/?${p}`, {
+    headers: { Authorization: `Bearer ${env.PREDICTHQ_API_KEY}`, Accept: "application/json" },
+  }).catch(() => null);
+  if (!r?.ok) throw new Error(`PredictHQ HTTP ${r?.status || "network"}`);
+  const j = await r.json().catch(() => ({}));
+  return (j.results || []).map(mapPredictHQEvent).filter(Boolean);
+}
+async function skSearchMapped(env, { q, from, to, size }) {
+  const p = new URLSearchParams({ apikey: env.SONGKICK_API_KEY, query: q, per_page: String(size) });
+  if (from) p.set("min_date", from);
+  if (to) p.set("max_date", to);
+  const r = await fetch(`https://api.songkick.com/api/3.0/search/events.json?${p}`).catch(() => null);
+  if (!r?.ok) throw new Error(`Songkick HTTP ${r?.status || "network"}`);
+  const j = await r.json().catch(() => ({}));
+  return (j.resultsPage?.results?.event || []).map(mapSongkickEvent).filter(Boolean);
+}
+async function sfSearchMapped(env, { q, from, to }) {
+  const p = new URLSearchParams({ artistName: q, p: "1" });
+  if (from && from === to) p.set("date", dmyOf(from));
+  else { if (from) p.append("date=>", dmyOf(from)); if (to) p.append("date=<=", dmyOf(to)); }
+  const r = await fetch(`https://api.setlist.fm/rest/1.0/search/setlists?${p}`, {
+    headers: { "x-api-key": env.SETLISTFM_API_KEY, Accept: "application/json" },
+  }).catch(() => null);
+  if (!r?.ok) throw new Error(`setlist.fm HTTP ${r?.status || "network"}`);
+  const j = await r.json().catch(() => ({}));
+  return (j.setlist || []).map(mapSetlistFmEvent).filter(Boolean);
+}
+function mapMusicbrainzEvent(ev) {
+  const dateKey = String(ev.date || "").slice(0, 10);
+  if (!isValidDateKey(dateKey)) return null;
+  const rels = ev.relations || [];
+  const bands = rels.filter(r => r.type === "artist").map(r => r.artist?.name).filter(Boolean);
+  const venueRel = rels.find(r => r.type === "venue");
+  const nm = ev.name || "";
+  return normalizeCandidate({
+    source: "musicbrainz", externalId: String(ev.id || ""), dateKey, startT: hhmm(ev.time || ""),
+    bands, title: bands.includes(nm) ? "" : nm,
+    venue: venueRel?.venue?.name || "", city: venueRel?.venue?.area?.name || ev.area?.name || "",
+    url: `https://musicbrainz.org/event/${ev.id}`,
+    status: dateKey > todayKey() ? "upcoming" : "past",
+  });
+}
+async function mbSearchMapped({ q }) {
+  const p = new URLSearchParams({ query: q, fmt: "json", limit: "25" });
+  const r = await fetch(`https://musicbrainz.org/ws/2/event/?${p}`, {
+    headers: { "User-Agent": "Stubs/1.0 (sanchitcop19@gmail.com)", Accept: "application/json" },
+  }).catch(() => null);
+  if (!r?.ok) throw new Error(`MusicBrainz HTTP ${r?.status || "network"}`);
+  const j = await r.json().catch(() => ({}));
+  return (j.events || []).map(mapMusicbrainzEvent).filter(Boolean);
+}
+async function handleSearchAll(request, env, user, url) {
+  if (!(await checkRate(env.DB, `search:${user.id}`, 60, 60_000))) return err(request, env, 429, "Search is rate-limited — wait a moment.");
+  const q = (url.searchParams.get("q") || "").trim();
+  if (!q) return err(request, env, 400, "Missing ?q= artist or event name.");
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const size = Math.min(50, Math.max(1, parseInt(url.searchParams.get("size") || "25", 10) || 25));
+  const results = [], seenFp = new Set(), sourcesTried = [], sourceErrors = {};
+  const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+  const addAll = list => {
+    for (const c of list || []) {
+      const k = fp(c);
+      if (seenFp.has(k)) continue;
+      seenFp.add(k); results.push(c);
+    }
+  };
+  const steps = [
+    ["ticketmaster", !!env.TICKETMASTER_API_KEY, () => tmSearchMapped(env, { q, from, to, size })],
+    ["seatgeek", !!env.SEATGEEK_CLIENT_ID, () => sgSearchMapped(env, { q, from, to, size })],
+    ["predicthq", !!env.PREDICTHQ_API_KEY, () => phqSearchMapped(env, { q, from, to, size })],
+    ["songkick", !!env.SONGKICK_API_KEY, () => skSearchMapped(env, { q, from, to, size })],
+  ];
+  for (const [name, configured, fn] of steps) {
+    if (!configured) continue;
+    sourcesTried.push(name);
+    try { addAll(await fn()); } catch (e) { sourceErrors[name] = String(e.message || e); }
+  }
+  let fallbackUsed = false;
+  if (!results.length) {
+    fallbackUsed = true;
+    const inRange = c => (!from || c.date >= from) && (!to || c.date <= to);
+    if (env.SETLISTFM_API_KEY) {
+      sourcesTried.push("setlistfm");
+      try { addAll((await sfSearchMapped(env, { q, from, to })).filter(inRange)); } catch (e) { sourceErrors.setlistfm = String(e.message || e); }
+    }
+    sourcesTried.push("musicbrainz");
+    try { addAll((await mbSearchMapped({ q })).filter(inRange)); } catch (e) { sourceErrors.musicbrainz = String(e.message || e); }
+  }
+  results.sort((a, b) => a.date.localeCompare(b.date));
+  return respond(request, env, { results, source: "all", sourcesTried, sourceErrors, fallbackUsed });
+}
 async function handleSearch(request, env, user, url, kind) {
   if (!(await checkRate(env.DB, `search:${user.id}`, 60, 60_000))) return err(request, env, 429, "Search is rate-limited — wait a moment.");
   const qText = (url.searchParams.get("q") || "").trim();
@@ -1784,13 +1919,15 @@ async function handleSearch(request, env, user, url, kind) {
   const size = Math.min(50, Math.max(1, parseInt(url.searchParams.get("size") || "25", 10) || 25));
   let apiUrl, headers = {}, mapFn, keyName, label;
   if (kind === "ticketmaster") {
-    keyName = "TICKETMASTER_API_KEY"; label = "Ticketmaster";
+    label = "Ticketmaster";
     if (!env.TICKETMASTER_API_KEY) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
-    const p = new URLSearchParams({ apikey: env.TICKETMASTER_API_KEY, keyword: qText, size: String(size), sort: "date,asc" });
-    if (from) p.set("startDateTime", `${from}T00:00:00Z`);
-    if (to) p.set("endDateTime", `${to}T23:59:59Z`);
-    apiUrl = `https://app.ticketmaster.com/discovery/v2/events.json?${p}`;
-    mapFn = ev => mapTicketmasterEvent(ev);
+    try {
+      const results = await tmSearchMapped(env, { q: qText, from, to, size });
+      return respond(request, env, { results, source: kind });
+    } catch (e) {
+      if (e.status === 401 || e.status === 403) return err(request, env, 502, "Ticketmaster rejected the server's API key.");
+      return err(request, env, 502, "Ticketmaster search failed.");
+    }
   } else if (kind === "songkick") {
     keyName = "SONGKICK_API_KEY"; label = "Songkick";
     if (!env.SONGKICK_API_KEY) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
@@ -1957,6 +2094,7 @@ export default {
         return respond(request, env, { feedPath: `/api/feed/${token}.ics` });
       }
 
+      if (path === "/api/search/all" && method === "GET") return handleSearchAll(request, env, user, url);
       const searchMatch = path.match(/^\/api\/search\/(ticketmaster|songkick|seatgeek|predicthq|setlistfm)$/);
       if (method === "GET" && searchMatch) return handleSearch(request, env, user, url, searchMatch[1]);
 
@@ -2049,4 +2187,4 @@ export default {
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, mapSeatgeekEvent, mapPredictHQEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, mapSeatgeekEvent, mapPredictHQEvent, mapMusicbrainzEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };

@@ -100,6 +100,7 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET/PUT/DELETE /api/calendar`, `POST /api/calendar/sync` | connected calendar feed (encrypted at rest; hourly cron sync) | yes |
 | `GET /api/feed/:token.ics` | subscribable calendar (token is the secret) | token |
 | `GET /api/public/:slug` | public profile if opted in | — |
+| `GET /api/search/all?q=&from=&to=` | unified search: merges Ticketmaster (with attraction-lookup fallback) + SeatGeek + PredictHQ + Songkick when configured, deduped; if all empty, falls back to setlist.fm + MusicBrainz past shows | yes |
 | `GET /api/search/ticketmaster\|songkick\|seatgeek\|predicthq\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |
 | `GET /api/spotify/connect`, `/callback`, `/status`; `DELETE /api/spotify` | link Spotify (top artists → recommendations), tokens encrypted | yes |
 | `GET /api/recommendations?refresh=1` | taste profile (concert history + Spotify) + scored upcoming shows near your cities, 6h cached | yes |
