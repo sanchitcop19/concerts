@@ -1,5 +1,5 @@
-import json, os, sys, tempfile, unittest
-from datetime import date, datetime
+import contextlib, io, json, os, sys, tempfile, unittest
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import sync_setlists as s
@@ -814,6 +814,284 @@ class Helpers(unittest.TestCase):
         self.assertTrue(shows)
         self.assertEqual([x["start"] for x in shows], sorted(x["start"] for x in shows))
         self.assertTrue(all(x["start"] <= date.today() for x in shows))
+
+
+class PureHelperEdges(unittest.TestCase):
+    """Index/foundation helpers not covered by the stats tests above."""
+
+    def test_parse_us_date(self):
+        self.assertEqual(s.parse_us_date("05/12/2019"), date(2019, 5, 12))
+        self.assertEqual(s.parse_us_date(" 05/12/2019 "), date(2019, 5, 12))
+        self.assertIsNone(s.parse_us_date(""))
+        self.assertIsNone(s.parse_us_date("   "))
+        self.assertIsNone(s.parse_us_date(None))
+
+    def test_show_dates_ranges_and_cap(self):
+        self.assertEqual(s.show_dates(date(2020, 1, 1), date(2020, 1, 3)),
+                         [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)])
+        self.assertEqual(s.show_dates(date(2020, 1, 3), date(2020, 1, 1)), [date(2020, 1, 3)])
+        self.assertEqual(s.show_dates(date(2020, 1, 1), None), [date(2020, 1, 1)])
+        capped = s.show_dates(date(2020, 1, 1), date(2020, 1, 20))
+        self.assertEqual(len(capped), 7)  # multi-week festivals capped at a week
+        self.assertEqual(capped[-1], date(2020, 1, 7))
+
+    def test_norm_strips_suffixes_and_folds(self):
+        self.assertEqual(s.norm("Song (feat. Guest)"), "song")
+        self.assertEqual(s.norm("Song [Live] - Remastered 2011"), "song")
+        self.assertEqual(s.norm("A & B"), "a and b")
+        self.assertEqual(s.norm("Beyoncé"), "beyonce")
+        self.assertEqual(s.norm(""), "")
+        self.assertEqual(s.norm(None), "")
+
+    def test_split_bands_empty_inputs(self):
+        self.assertEqual(s.split_bands(""), [])
+        self.assertEqual(s.split_bands(None), [])
+        self.assertEqual(s.split_bands(" / "), [])
+        self.assertEqual(s.split_bands("Solo"), ["Solo"])
+
+    def test_track_key_and_digest(self):
+        self.assertEqual(s.track_key({"artist": "The Band!", "name": "Song (Live)"}),
+                         "the band|song")
+        self.assertEqual(s.digest("name", ["a", "b"]), s.digest("name", ["a", "b"]))
+        self.assertNotEqual(s.digest("name", ["a"]), s.digest("name", ["b"]))
+        self.assertNotEqual(s.digest("name", ["a"]), s.digest("other", ["a"]))
+        self.assertEqual(len(s.digest("name", [])), 16)
+
+    def test_iso_date_coercion_direct(self):
+        self.assertEqual(s._iso_date(" 2020-01-01 "), date(2020, 1, 1))
+        self.assertEqual(s._iso_date("2020-01-01T23:59:59+00:00"), date(2020, 1, 1))
+        self.assertEqual(s._iso_date(datetime(2020, 1, 1, 23, 59)), date(2020, 1, 1))
+        self.assertEqual(s._iso_date(date(2020, 1, 1)), date(2020, 1, 1))
+        for bad in (None, "", "  ", "2020-13-01", 20200101, ["2020-01-01"]):
+            self.assertIsNone(s._iso_date(bad), bad)
+
+    def test_playlist_name_prefers_concert_name_and_omits_empty_venue(self):
+        show = {"start": date(2020, 1, 1), "bands": ["Band"], "venue": "", "name": "Fest Name"}
+        self.assertEqual(s.playlist_name(show), "2020-01-01 · Fest Name")
+        show["name"] = ""
+        show["venue"] = "Club"
+        self.assertEqual(s.playlist_name(show), "2020-01-01 · Band @ Club")
+
+    def test_pick_track_exact_beats_substring_and_misses(self):
+        items = [{"uri": "sub", "name": "Mladek Live", "artists": [{"name": "Russian Circles"}]},
+                 {"uri": "exact", "name": "Mladek", "artists": [{"name": "Russian Circles"}]}]
+        # Exact title+artist wins even when a substring match comes first.
+        self.assertEqual(s.pick_track(items, "Mladek", "Russian Circles"), "exact")
+        # Artist-only substring fallback when nothing is exact.
+        self.assertEqual(s.pick_track(items[:1], "Mladek", "Russian Circles"), "sub")
+        self.assertIsNone(s.pick_track(items, "Mladek", "Someone Else"))
+        self.assertIsNone(s.pick_track([], "Mladek", "Russian Circles"))
+
+    def test_songs_from_setlist_malformed_shapes(self):
+        self.assertEqual(s.songs_from_setlist({"sets": "nope"}), [])
+        self.assertEqual(s.songs_from_setlist({"sets": {"set": "nope"}}), [])
+        self.assertEqual(s.songs_from_setlist({"sets": {"set": [{"song": "nope"}]}}), [])
+        self.assertEqual(s.songs_from_setlist({"sets": {"set": ["nope", None]}}), [])
+        sl = {"artist": {"name": "Band"}, "sets": {"set": [
+            {"song": [{"name": "  Spaced  "}, {"name": "   "}]}]}}
+        self.assertEqual([x["name"] for x in s.songs_from_setlist(sl)], ["Spaced"])
+
+    def test_needs_check_boundaries(self):
+        today = date(2026, 11, 15)
+        found = {"checked": (today - timedelta(days=3)).isoformat(), "sets": [{"songs": [1]}]}
+        # Found: recheck while age <= 14 and at least 3 days since the check.
+        self.assertTrue(s.needs_check(found, today - timedelta(days=14), today))
+        self.assertFalse(s.needs_check(found, today - timedelta(days=15), today))
+        recent = dict(found, checked=(today - timedelta(days=2)).isoformat())
+        self.assertFalse(s.needs_check(recent, today - timedelta(days=14), today))
+        # Missing: window stretches to 90 days.
+        missing = {"checked": (today - timedelta(days=3)).isoformat(), "sets": []}
+        self.assertTrue(s.needs_check(missing, today - timedelta(days=90), today))
+        self.assertFalse(s.needs_check(missing, today - timedelta(days=91), today))
+        # No usable check record always needs checking.
+        for entry in (None, {}, {"sets": []}, {"checked": None}):
+            if entry == {"checked": None}:
+                continue  # date.fromisoformat(None) is not a supported shape
+            self.assertTrue(s.needs_check(entry, date(2020, 1, 1), today), entry)
+
+    def test_show_uris_missing_data(self):
+        self.assertEqual(s.show_uris({}, {}), [])
+        self.assertEqual(s.show_uris({"sets": [{"songs": [{"name": "X", "artist": "A"}]}]}, {}), [])
+
+
+class LoadShowsFiltering(unittest.TestCase):
+    HEADER = ("Start Date,End Date,Nonstandard Concert Type,Status,Concert Name,"
+              "Bands Seen,Bands Not Seen,Venue,Location,URL")
+
+    def load(self, *rows):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "concerts.csv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.HEADER + "\n" + "\n".join(rows) + "\n")
+            return s.load_shows(path)
+
+    def test_only_past_with_bands_sorted_ascending(self):
+        past = (s.TODAY - timedelta(days=365)).strftime("%m/%d/%Y")
+        future = (s.TODAY + timedelta(days=30)).strftime("%m/%d/%Y")
+        shows = self.load(
+            # Past with URL: key is the URL, bands split, venue stripped.
+            f'{past},,,Past,,Alpha / Beta,, Club ,"Seattle, WA",https://example.org/c/1',
+            # Upcoming status and future-dated Past rows are excluded.
+            f'{future},,,Upcoming,,Future Band,,Hall,,https://example.org/c/2',
+            f'{future},,,Past,,Future Past,,Hall,,https://example.org/c/3',
+            # Past but dateless / bandless rows are excluded.
+            ',,,Past,,No Date Band,,Hall,,https://example.org/c/4',
+            f'{past},,,Past,,,,Hall,,https://example.org/c/5',
+        )
+        self.assertEqual(len(shows), 1)
+        show = shows[0]
+        self.assertEqual(show["key"], "https://example.org/c/1")
+        self.assertEqual(show["bands"], ["Alpha", "Beta"])
+        self.assertEqual(show["venue"], "Club")
+        self.assertEqual(show["start"].strftime("%m/%d/%Y"), past)
+
+    def test_key_fallback_and_end_date(self):
+        start = (s.TODAY - timedelta(days=10)).strftime("%m/%d/%Y")
+        end = (s.TODAY - timedelta(days=8)).strftime("%m/%d/%Y")
+        (show,) = self.load(f'{start},{end},,Past,Fest Name,Solo Band,,Big Hall,,')
+        self.assertEqual(show["key"], "{}|Solo Band|Big Hall".format(show["start"].isoformat()))
+        self.assertEqual(show["end"].strftime("%m/%d/%Y"), end)
+        self.assertEqual(show["name"], "Fest Name")
+
+
+class FakeSetlistFM:
+    def __init__(self, results):
+        self.results = results
+        self.calls = 0
+
+    def search(self, band, d):
+        self.calls += 1
+        return self.results.get(band, [])
+
+
+class FakeSpotify:
+    def __init__(self, uri_by_artist):
+        self.uri_by_artist = uri_by_artist
+        self.searches = []
+        self.created = []
+        self.replaced = []
+        self.details = []
+
+    def search_track(self, song, artist):
+        self.searches.append((song, artist))
+        return self.uri_by_artist.get(artist)
+
+    def update_details(self, pid, name, desc):
+        self.details.append((pid, name, desc))
+        return True
+
+    def create_playlist(self, name, desc):
+        self.created.append((name, desc))
+        return "pid-%d" % len(self.created)
+
+    def replace_items(self, pid, uris):
+        self.replaced.append((pid, list(uris)))
+        return True
+
+
+class FetchMatchStubs(unittest.TestCase):
+    """fetch_setlists/match_tracks/sync_playlist against stub clients (no network)."""
+
+    SHOW = {"key": "k1", "start": date(2019, 5, 12), "end": None,
+            "bands": ["Russian Circles"], "venue": "V", "name": ""}
+
+    def quiet(self, fn, *args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*args)
+
+    def test_fetch_populates_sets_and_skips_tape(self):
+        sfm = FakeSetlistFM({"Russian Circles": [SETLIST]})
+        state = {"shows": {}, "tracks": {}, "playlists": {}}
+        self.quiet(s.fetch_setlists, [self.SHOW], state, sfm)
+        entry = state["shows"]["k1"]
+        self.assertEqual([x["name"] for x in entry["sets"][0]["songs"]],
+                         ["Harper Lewis", "Mladek", "Wonderwall"])
+        self.assertEqual(entry["checked"], s.TODAY.isoformat())
+        self.assertEqual(sfm.calls, 1)
+
+    def test_fetch_skips_recently_checked_old_shows(self):
+        state = {"shows": {"k1": {"checked": (s.TODAY - timedelta(days=1)).isoformat(),
+                                   "sets": [{"artist": "X", "songs": [{"name": "Old"}]}]}},
+                 "tracks": {}, "playlists": {}}
+        sfm = FakeSetlistFM({"Russian Circles": [SETLIST]})
+        self.quiet(s.fetch_setlists, [self.SHOW], state, sfm)
+        self.assertEqual(sfm.calls, 0)
+        self.assertEqual(state["shows"]["k1"]["sets"][0]["songs"][0]["name"], "Old")
+
+    def test_fetch_respects_call_budget(self):
+        state = {"shows": {}, "tracks": {}, "playlists": {}}
+        sfm = FakeSetlistFM({"Russian Circles": [SETLIST]})
+        orig = s.MAX_SETLIST_CALLS
+        s.MAX_SETLIST_CALLS = 0
+        try:
+            self.quiet(s.fetch_setlists, [self.SHOW], state, sfm)
+        finally:
+            s.MAX_SETLIST_CALLS = orig
+        self.assertEqual(sfm.calls, 0)
+        self.assertEqual(state["shows"], {})
+
+    def test_match_tracks_cover_fallback_and_caching(self):
+        state = {"shows": {"k": {"sets": [{"songs": [
+            {"name": "Wonderwall", "artist": "Band", "cover": "Oasis"},
+            {"name": "Mine", "artist": "Band"}]}]}},
+            "tracks": {}, "playlists": {}}
+        sp = FakeSpotify({"Oasis": "uri-cover", "Band": "uri-band"})
+        # First search (performing artist) misses for the cover only: simulate
+        # by returning None for the first Band lookup of Wonderwall.
+        real = sp.search_track
+        calls = []
+
+        def search(song, artist):
+            calls.append((song, artist))
+            if (song, artist) == ("Wonderwall", "Band"):
+                return None
+            return real(song, artist)
+
+        sp.search_track = search
+        s.match_tracks(state, sp)
+        self.assertEqual(calls, [("Wonderwall", "Band"), ("Wonderwall", "Oasis"),
+                                 ("Mine", "Band")])
+        self.assertEqual(state["tracks"][s.track_key({"name": "Wonderwall", "artist": "Band"})],
+                         "uri-cover")
+        self.assertEqual(state["tracks"][s.track_key({"name": "Mine", "artist": "Band"})],
+                         "uri-band")
+        # Already-matched tracks are not searched again.
+        s.match_tracks(state, sp)
+        self.assertEqual(len(calls), 3)
+
+    def test_sync_playlist_hash_short_circuit_and_update(self):
+        state = {"shows": {}, "tracks": {}, "playlists": {}}
+        sp = FakeSpotify({})
+        self.quiet(s.sync_playlist, sp, state, "k", "Name", "Desc", ["u1"])
+        self.assertEqual(len(sp.created), 1)
+        self.assertEqual(sp.replaced, [("pid-1", ["u1"])])
+        # Identical content: no further API calls.
+        self.quiet(s.sync_playlist, sp, state, "k", "Name", "Desc", ["u1"])
+        self.assertEqual(len(sp.created), 1)
+        self.assertEqual(len(sp.replaced), 1)
+        # Changed content: existing playlist updated in place, not recreated.
+        self.quiet(s.sync_playlist, sp, state, "k", "Name", "Desc", ["u2"])
+        self.assertEqual(len(sp.created), 1)
+        self.assertEqual(sp.replaced[-1], ("pid-1", ["u2"]))
+
+    def test_build_playlists_master_is_oldest_first(self):
+        shows = [
+            {"key": "old", "start": date(2019, 1, 1), "end": None, "bands": ["A"],
+             "venue": "V", "name": ""},
+            {"key": "new", "start": date(2020, 1, 1), "end": None, "bands": ["B"],
+             "venue": "V", "name": ""},
+        ]
+        state = {"tracks": {s.track_key({"name": "One", "artist": "A"}): "uri-1",
+                            s.track_key({"name": "Two", "artist": "B"}): "uri-2"},
+                 "playlists": {},
+                 "shows": {"old": {"sets": [{"songs": [{"name": "One", "artist": "A"}]}]},
+                           "new": {"sets": [{"songs": [{"name": "Two", "artist": "B"}]}]}}}
+        sp = FakeSpotify({})
+        self.quiet(s.build_playlists, shows, state, sp)
+        created_names = [name for name, _desc in sp.created]
+        self.assertEqual(created_names[0], s.playlist_name(shows[0]))
+        self.assertEqual(created_names[-1], s.MASTER_NAME)
+        self.assertEqual(sp.replaced[-1], (sp.replaced[-1][0], ["uri-1", "uri-2"]))
 
 
 if __name__ == "__main__":

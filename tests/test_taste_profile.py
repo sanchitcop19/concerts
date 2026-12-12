@@ -191,5 +191,31 @@ class BuildTasteProfileFile(unittest.TestCase):
                 self.assertEqual(f.read(), text)
 
 
+class EdgeCases(unittest.TestCase):
+    def test_iso_dates_accepted_and_nonstrings_guarded(self):
+        p = t.build_taste_profile([
+            row(**{"Start Date": "2026-12-13", "Bands Seen": "ISO Band"}),
+        ])
+        self.assertEqual(p["totalShows"], 1)
+        self.assertEqual(p["anchorDate"], "2026-12-13")
+        self.assertIsNone(t.parse_date(None))
+        self.assertEqual(t.normalize(None), "")
+        self.assertEqual(t.split_bands(None), [])
+
+    def test_top_venues_capped_at_25(self):
+        rows = [row(**{"Venue": "Venue {:02d}".format(i)}) for i in range(30)]
+        p = t.build_taste_profile(rows)
+        self.assertEqual(len(p["topVenues"]), 25)
+
+    def test_venue_grouping_ignores_leading_the_and_punctuation(self):
+        p = t.build_taste_profile([
+            row(**{"Venue": "Neptune Theatre", "Bands Seen": "A Band"}),
+            row(**{"Venue": "the neptune theatre!", "Bands Seen": "B Band"}),
+        ])
+        self.assertEqual(p["topVenues"], [
+            {"name": "Neptune Theatre",
+             "city": "Seattle, Washington, United States", "count": 2}])
+
+
 if __name__ == "__main__":
     unittest.main()

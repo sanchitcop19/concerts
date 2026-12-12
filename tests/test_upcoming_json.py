@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import build_upcoming_json as u
@@ -170,6 +170,34 @@ class BuildUpcomingFile(unittest.TestCase):
                 w.writerow(row(**{"Start Date": "01/01/2020"}))
             self.assertEqual(u.build_upcoming(csv_path=csv_path, today=TODAY),
                              {"generatedFrom": "data/concerts.csv", "shows": []})
+
+
+class EdgeCases(unittest.TestCase):
+    def test_location_with_four_components_takes_last_as_country(self):
+        shows = u.build_upcoming_shows([
+            row(**{"Location": "A, B, C, D"}),
+        ], today=TODAY)
+        self.assertEqual((shows[0]["city"], shows[0]["state"], shows[0]["country"]),
+                         ("A", "B", "D"))
+
+    def test_end_equal_to_start_is_kept(self):
+        shows = u.build_upcoming_shows([
+            row(**{"Start Date": "12/13/2026", "End Date": "12/13/2026"}),
+        ], today=TODAY)
+        self.assertEqual(shows[0]["endDate"], "2026-12-13")
+
+    def test_today_accepts_datetime(self):
+        shows = u.build_upcoming_shows([
+            row(**{"Start Date": "12/11/2026", "Bands Seen": "Today Band"}),
+        ], today=datetime(2026, 12, 11, 23, 59))
+        self.assertEqual([s["artists"] for s in shows], [["Today Band"]])
+
+    def test_nonstring_inputs_guarded(self):
+        self.assertEqual(u.split_bands(None), [])
+        self.assertEqual(u.split_bands(123), [])
+        self.assertIsNone(u.parse_us_date(None))
+        self.assertIsNone(u.parse_us_date(20261213))
+        self.assertEqual(u.parse_location(None), ("", "", ""))
 
 
 if __name__ == "__main__":
