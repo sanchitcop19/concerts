@@ -3,7 +3,12 @@ import WebKit
 
 /// The live dashboard. Each tab shows one part of it (?view=…), so every data
 /// update or design change on the website shows up in the app with no new build.
-let siteRoot = "https://sanchitcop19.github.io/concerts/"
+/// The address comes from the StubsSiteURL build setting (ios/project.yml) —
+/// change that one line when the multi-user Cloudflare app is deployed.
+let siteRoot: String = {
+    let raw = (Bundle.main.infoDictionary?["StubsSiteURL"] as? String) ?? "https://sanchitcop19.github.io/concerts/"
+    return raw.hasSuffix("/") ? raw : raw + "/"
+}()
 
 /// Same near-black as the page's hero, so launch → page has no white flash.
 let heroBlack = Color(red: 11 / 255, green: 10 / 255, blue: 16 / 255)

@@ -1,0 +1,31 @@
+# Stubs API — Cloudflare Worker + D1. See README.md in this folder for setup.
+name = "stubs-api"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Database. Create with:  wrangler d1 create stubs
+# then paste the database_id it prints below.
+[[d1_databases]]
+binding = "DB"
+database_name = "stubs"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Plain config (not secrets). Override per-deployment in .dev.vars / dashboard.
+[vars]
+# Public base URL of the web app, used in password-reset emails. Leave empty to
+# derive it from the request origin.
+APP_BASE_URL = ""
+# Comma-separated browser origins allowed to call this API with credentials.
+# Leave empty for same-origin only (recommended: serve the app and /api/* from
+# one domain via Workers Routes, see README). For local dev add your dev origin.
+ALLOWED_ORIGINS = ""
+# Set to "1" ONLY when this Worker route is protected by Cloudflare Access, so
+# the Cf-Access-Authenticated-User-Email header can be trusted to auto-login.
+CF_ACCESS_ENABLED = "0"
+
+[observability]
+enabled = true
+
+# Secrets are set with `wrangler secret put NAME` (never commit them):
+#   TICKETMASTER_API_KEY, SONGKICK_API_KEY, SETLISTFM_API_KEY  (search proxy)
+#   RESEND_API_KEY, MAIL_FROM                                  (password-reset email, optional)

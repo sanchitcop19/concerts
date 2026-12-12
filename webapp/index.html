@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0a10">
+<title>Stubs — your concerts</title>
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  :root{color-scheme:light dark;--bg:#f4f2ee;--surface:#fff;--line:#e2ded6;--ink:#141218;--ink2:#5c5866;--accent:#6250d6}
+  @media (prefers-color-scheme:dark){:root{--bg:#0e0d12;--surface:#17161c;--line:#2b2935;--ink:#f2f0f7;--ink2:#b3aec2;--accent:#9085e9}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+  .wrap{max-width:880px;margin:0 auto;padding:20px 16px 60px}
+  h1{font-size:34px;letter-spacing:-.03em;margin:8px 0 2px}
+  h2{font-size:18px;margin:26px 0 8px}
+  .sub{color:var(--ink2)}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px;margin-top:16px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+  label.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;color:var(--ink2);letter-spacing:.04em;text-transform:uppercase}
+  input,select{font:400 15px system-ui,sans-serif;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);width:100%}
+  @media (hover:none){input,select{font-size:16px}}
+  .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  @media (max-width:600px){.grid{grid-template-columns:minmax(0,1fr)}}
+  button{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:9px 16px;font:600 14px system-ui,sans-serif;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button[disabled]{opacity:.45;cursor:default}
+  button.seg-on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .msg{color:#b3261e;min-height:1.2em}
+  .ok{color:#137333}
+  .stat{display:inline-block;border:1px solid var(--line);border-radius:12px;padding:8px 14px;margin:4px 6px 0 0;background:var(--surface)}
+  .stat b{display:block;font-size:20px}
+  .stat span{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--ink2)}
+  .concert{display:flex;gap:12px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:10px 14px;margin-top:8px}
+  .concert .d{flex:0 0 52px;text-align:center;border-right:1px dashed var(--line);padding-right:12px}
+  .concert .d b{display:block;font-size:20px;line-height:1}
+  .concert .d span{font-size:10px;color:var(--ink2);text-transform:uppercase}
+  .concert .main{flex:1;min-width:0}
+  .concert .t{font-weight:700}
+  .concert .w{font-size:13px;color:var(--ink2)}
+  .badge{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--ink2);white-space:nowrap}
+  .del{color:#b3261e;border-color:transparent;background:none;padding:6px 8px}
+  .res{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;cursor:pointer;background:var(--surface)}
+  .res img{width:72px;height:42px;object-fit:cover;border-radius:8px;flex:0 0 auto}
+  .hidden{display:none!important}
+  code{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:13px;word-break:break-all}
+  a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Stubs</h1>
+  <p class="sub">Your concerts, stats, years in review — and a calendar feed.</p>
+
+  <!-- Logged out -->
+  <div id="authView">
+    <div class="card">
+      <div class="row" role="tablist" aria-label="Log in or sign up">
+        <button id="tabLogin" class="seg-on" type="button">Log in</button>
+        <button id="tabSignup" type="button">Sign up</button>
+      </div>
+      <form id="authForm" class="grid" style="margin-top:14px">
+        <label class="fld" id="nameFld" style="display:none">Name<input id="aName" autocomplete="name"></label>
+        <label class="fld">Email<input id="aEmail" type="email" required autocomplete="email"></label>
+        <label class="fld">Password<input id="aPw" type="password" required autocomplete="current-password"></label>
+      </form>
+      <p class="msg" id="authMsg"></p>
+      <div class="row">
+        <button id="authGo" class="primary" type="button">Log in</button>
+        <button id="forgotBtn" type="button">Forgot password?</button>
+      </div>
+    </div>
+    <div class="card hidden" id="resetCard">
+      <h2 style="margin-top:0">Set a new password</h2>
+      <label class="fld">New password<input id="rPw" type="password"></label>
+      <p class="msg" id="resetMsg"></p>
+      <button id="resetGo" class="primary" type="button">Save new password</button>
+    </div>
+  </div>
+
+  <!-- Logged in -->
+  <div id="appView" class="hidden">
+    <div class="row" style="margin-top:10px">
+      <span class="sub" id="who"></span><span class="grow"></span>
+      <button id="logoutBtn" type="button">Log out</button>
+    </div>
+    <div id="stats"></div>
+
+    <div class="row" style="margin-top:16px">
+      <input id="q" class="grow" type="search" placeholder="Search your concerts" aria-label="Search your concerts">
+      <select id="yearSel" style="width:auto" aria-label="Year"><option value="">All years</option></select>
+      <button id="addToggle" class="primary" type="button">+ Add a show</button>
+    </div>
+
+    <div id="addPanel" class="card hidden">
+      <h2 style="margin-top:0">Find a show you were at</h2>
+      <div class="row" id="srcSeg">
+        <button type="button" data-src="ticketmaster" class="seg-on">Ticketmaster</button>
+        <button type="button" data-src="songkick">Songkick</button>
+        <button type="button" data-src="setlistfm">setlist.fm (past shows)</button>
+      </div>
+      <div class="grid" style="margin-top:12px">
+        <label class="fld">Artist or event<input id="pkQ" type="search" placeholder="e.g. Russian Circles"></label>
+        <label class="fld">From<input id="pkFrom" type="date"></label>
+        <label class="fld">To<input id="pkTo" type="date"></label>
+      </div>
+      <p class="msg" id="pkMsg"></p>
+      <div class="row">
+        <button id="pkGo" class="primary" type="button">Search</button>
+        <button id="pkAdd" type="button" disabled>Add selected show</button>
+      </div>
+      <div id="pkResults"></div>
+
+      <h2>Type it in yourself</h2>
+      <div class="grid">
+        <label class="fld">Artists (separate with /)<input id="mBands"></label>
+        <label class="fld">Date<input id="mDate" type="date"></label>
+        <label class="fld">Doors<input id="mDoors" type="time"></label>
+        <label class="fld">Show starts<input id="mStart" type="time"></label>
+        <label class="fld">Venue<input id="mVenue"></label>
+        <label class="fld">City<input id="mCity"></label>
+        <label class="fld">State / region<input id="mState"></label>
+        <label class="fld">Country<input id="mCountry"></label>
+        <label class="fld">Tour / event name<input id="mTitle"></label>
+        <label class="fld">Status<select id="mStatus"><option value="past">I was there</option><option value="upcoming">Going</option></select></label>
+      </div>
+      <p class="msg" id="mMsg"></p>
+      <button id="mAdd" class="primary" type="button">Add this show</button>
+
+      <h2>Import a file</h2>
+      <p class="sub">Concert Archives spreadsheet (.csv/.xlsx), a similar CSV, or a calendar (.ics). Duplicates are skipped.</p>
+      <label class="fld">Choose a file<input id="impFile" type="file" accept=".csv,.xlsx,.ics"></label>
+      <p class="msg" id="impMsg"></p>
+    </div>
+
+    <h2>Your concerts</h2>
+    <div id="list"><p class="sub">Loading…</p></div>
+    <button id="moreBtn" class="hidden" type="button" style="margin-top:12px">Show more</button>
+
+    <div class="card">
+      <h2 style="margin-top:0">Take your concerts anywhere</h2>
+      <div class="row">
+        <button id="expCsv" type="button">Download CSV</button>
+        <button id="feedCopy" type="button">Copy calendar feed link</button>
+        <button id="feedRotate" type="button">New calendar link</button>
+      </div>
+      <p class="sub">Calendar feed (subscribe in Google/Apple Calendar → “from URL”):<br><code id="feedUrl">…</code></p>
+      <p class="msg ok" id="exportMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">Profile</h2>
+      <div class="grid">
+        <label class="fld">Display name<input id="pName"></label>
+        <label class="fld">Public link slug<input id="pSlug" placeholder="e.g. alex-live"></label>
+      </div>
+      <label class="row" style="margin-top:10px"><input id="pPublic" type="checkbox" style="width:auto"> Make my concerts public at that link</label>
+      <p class="msg" id="profMsg"></p>
+      <button id="profSave" class="primary" type="button">Save profile</button>
+      <p class="sub" id="profLink"></p>
+      <details style="margin-top:14px">
+        <summary>Advanced: API server address</summary>
+        <p class="sub">Only needed if this page and the API are on different domains. Normally leave blank.</p>
+        <div class="row"><input id="apiBase" class="grow" placeholder="https://stubs-api.example.workers.dev"><button id="apiBaseSave" type="button">Save</button></div>
+      </details>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const API = () => (localStorage.getItem("stubs.apiBase") || window.STUBS_API_BASE || "").replace(/\/$/, "");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path, { method = "GET", body } = {}) {
+  const r = await fetch(`${API()}${path}`, {
+    method, credentials: "include",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  return { status: r.status, ok: r.ok, data };
+}
+const localKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const TODAY = localKey(new Date());
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const clock = t => { if (!t) return ""; const [h, m] = t.split(":").map(Number); return `${h % 12 || 12}${m ? ":" + String(m).padStart(2, "0") : ""} ${h < 12 ? "AM" : "PM"}`; };
+const fmtDate = k => { const d = new Date(k + "T12:00"); return isNaN(d) ? k : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`; };
+
+let ME = null, CONCERTS = [], SHOWN = 80, PK = { src: "ticketmaster", results: [], picked: -1 };
+
+// ---------- auth ----------
+let authMode = "login";
+function setAuthMode(m) {
+  authMode = m;
+  $("tabLogin").classList.toggle("seg-on", m === "login");
+  $("tabSignup").classList.toggle("seg-on", m === "signup");
+  $("nameFld").style.display = m === "signup" ? "" : "none";
+  $("authGo").textContent = m === "signup" ? "Create account" : "Log in";
+  $("aPw").autocomplete = m === "signup" ? "new-password" : "current-password";
+  $("authMsg").textContent = "";
+}
+$("tabLogin").onclick = () => setAuthMode("login");
+$("tabSignup").onclick = () => setAuthMode("signup");
+$("authGo").onclick = async () => {
+  $("authMsg").textContent = "…";
+  const body = { email: $("aEmail").value.trim(), password: $("aPw").value };
+  if (authMode === "signup") body.displayName = $("aName").value.trim();
+  const r = await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body });
+  if (!r.ok) { $("authMsg").textContent = r.data.error || "Something went wrong."; return; }
+  await enterApp();
+};
+$("authForm").addEventListener("submit", e => { e.preventDefault(); $("authGo").click(); });
+$("forgotBtn").onclick = async () => {
+  const email = $("aEmail").value.trim();
+  if (!email) { $("authMsg").textContent = "Type your email above first, then tap Forgot password."; return; }
+  const r = await api("/api/auth/reset-request", { method: "POST", body: { email } });
+  $("authMsg").textContent = r.data.message || "If that account exists, a reset link is on its way.";
+  $("authMsg").className = "msg ok";
+};
+const resetToken = location.hash.startsWith("#reset=") ? decodeURIComponent(location.hash.slice(7)) : "";
+if (resetToken) $("resetCard").classList.remove("hidden");
+$("resetGo").onclick = async () => {
+  const r = await api("/api/auth/reset", { method: "POST", body: { token: resetToken, password: $("rPw").value } });
+  $("resetMsg").textContent = r.ok ? "Password saved — log in above." : (r.data.error || "That link didn’t work.");
+  if (r.ok) { $("resetMsg").className = "msg ok"; history.replaceState(null, "", location.pathname); $("resetCard").classList.add("hidden"); }
+};
+$("logoutBtn").onclick = async () => { await api("/api/auth/logout", { method: "POST" }); location.reload(); };
+
+// ---------- app ----------
+async function enterApp() {
+  const r = await api("/api/auth/me");
+  if (!r.ok || !r.data.user) { $("authView").classList.remove("hidden"); return; }
+  ME = r.data.user;
+  $("authView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+  $("who").textContent = ME.email;
+  $("pName").value = ME.displayName || "";
+  $("pSlug").value = ME.publicSlug || "";
+  $("pPublic").checked = !!ME.isPublic;
+  $("apiBase").value = API();
+  updateFeedUi(r.data.feedPath);
+  await loadConcerts();
+}
+function updateFeedUi(feedPath) { $("feedUrl").textContent = feedPath ? `${API()}${feedPath}` : "—"; }
+async function loadConcerts() {
+  const r = await api("/api/concerts?limit=2000");
+  CONCERTS = r.data.concerts || [];
+  renderStats(); renderYears(); renderList();
+}
+function renderStats() {
+  const artists = new Set(CONCERTS.flatMap(c => c.bands || []));
+  const years = new Set(CONCERTS.map(c => c.date.slice(0, 4)));
+  const upcoming = CONCERTS.filter(c => c.status === "upcoming").length;
+  $("stats").innerHTML = [
+    [CONCERTS.length, "concerts"], [artists.size, "artists"], [years.size, "years"], [upcoming, "upcoming"],
+  ].map(([v, l]) => `<span class="stat"><b>${v}</b><span>${l}</span></span>`).join("");
+}
+function renderYears() {
+  const years = [...new Set(CONCERTS.map(c => c.date.slice(0, 4)))].sort().reverse();
+  const cur = $("yearSel").value;
+  $("yearSel").innerHTML = `<option value="">All years</option>` + years.map(y => `<option ${y === cur ? "selected" : ""}>${y}</option>`).join("");
+}
+function filtered() {
+  const q = $("q").value.trim().toLowerCase(), y = $("yearSel").value;
+  return CONCERTS.filter(c =>
+    (!y || c.date.startsWith(y)) &&
+    (!q || [c.title, c.venue, c.place, ...(c.bands || [])].join(" ").toLowerCase().includes(q)));
+}
+function renderList() {
+  const rows = filtered();
+  const shown = rows.slice(0, SHOWN);
+  $("list").innerHTML = shown.map(c => {
+    const d = new Date(c.date + "T12:00");
+    const times = [c.doorsTime ? `Doors ${clock(c.doorsTime)}` : "", c.startTime ? `Show ${clock(c.startTime)}` : ""].filter(Boolean).join(" · ");
+    return `<div class="concert">
+      <div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
+      <div class="main">
+        <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+        ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
+        <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
+      </div>
+      <span class="badge">${esc(c.source || "")}</span>
+      ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}
+      <button type="button" class="del" data-del="${c.id}" aria-label="Remove">Remove</button>
+    </div>`;
+  }).join("") || `<p class="sub">No concerts yet — add your first above.</p>`;
+  $("moreBtn").classList.toggle("hidden", rows.length <= SHOWN);
+  $("list").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    if (!confirm("Remove this concert?")) return;
+    await api(`/api/concerts/${b.dataset.del}`, { method: "DELETE" });
+    await loadConcerts();
+  });
+}
+$("moreBtn").onclick = () => { SHOWN += 160; renderList(); };
+$("q").oninput = () => { SHOWN = 80; renderList(); };
+$("yearSel").onchange = () => { SHOWN = 80; renderList(); };
+
+// ---------- add a show: live search via the server ----------
+$("addToggle").onclick = () => $("addPanel").classList.toggle("hidden");
+$("srcSeg").querySelectorAll("button").forEach(b => b.onclick = () => {
+  PK.src = b.dataset.src;
+  $("srcSeg").querySelectorAll("button").forEach(x => x.classList.toggle("seg-on", x === b));
+});
+{
+  const d0 = new Date(); d0.setFullYear(d0.getFullYear() - 10);
+  const d1 = new Date(); d1.setFullYear(d1.getFullYear() + 1);
+  $("pkFrom").value = localKey(d0); $("pkTo").value = localKey(d1);
+}
+function renderResults() {
+  const have = new Set(CONCERTS.map(c => c.url ? `u:${c.url.replace(/\/$/, "").toLowerCase()}` : `${c.date}|${(c.bands || []).join("")}|${c.venue}`));
+  $("pkResults").innerHTML = PK.results.map((c, i) => {
+    const d = new Date(c.date + "T12:00");
+    const times = [c.doorsTime ? `Doors ${clock(c.doorsTime)}` : "", c.startTime ? `Show ${clock(c.startTime)}` : ""].filter(Boolean).join(" · ");
+    return `<label class="res"><input type="radio" name="pkPick" value="${i}" style="width:auto">
+      <span><b>${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}</b><br>
+      ${esc((c.bands || []).join(" / ") || c.title || "")}<br>
+      <span class="sub">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</span></span>
+      ${c.image ? `<img src="${esc(c.image)}" alt="" loading="lazy">` : ""}</label>`;
+  }).join("") || `<p class="sub">No shows found — try a wider date range.</p>`;
+  $("pkAdd").disabled = PK.picked < 0;
+}
+$("pkResults").addEventListener("change", e => {
+  if (e.target.name !== "pkPick") return;
+  PK.picked = +e.target.value; $("pkAdd").disabled = false;
+});
+$("pkGo").onclick = async () => {
+  const q = $("pkQ").value.trim();
+  if (!q) { $("pkMsg").textContent = "Type an artist or event name first."; return; }
+  const btn = $("pkGo"); btn.disabled = true; btn.textContent = "Searching…"; $("pkMsg").textContent = "";
+  const p = new URLSearchParams({ q, from: $("pkFrom").value, to: $("pkTo").value });
+  const r = await api(`/api/search/${PK.src}?${p}`);
+  btn.disabled = false; btn.textContent = "Search";
+  if (!r.ok) { $("pkMsg").textContent = r.data.error || "Search failed."; PK.results = []; PK.picked = -1; $("pkResults").innerHTML = ""; $("pkAdd").disabled = true; return; }
+  PK.results = r.data.results || []; PK.picked = -1; renderResults();
+};
+$("pkQ").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("pkGo").click(); } });
+$("pkAdd").onclick = async () => {
+  const c = PK.results[PK.picked]; if (!c) return;
+  const r = await api("/api/concerts", { method: "POST", body: c });
+  $("pkMsg").textContent = r.ok ? (r.data.created ? "Added to your concerts." : "Already in your list.") : (r.data.error || "Couldn’t add it.");
+  $("pkMsg").className = r.ok ? "msg ok" : "msg";
+  if (r.ok) await loadConcerts();
+};
+$("mAdd").onclick = async () => {
+  const bands = $("mBands").value.split(/\s+\/\s+/).map(s => s.trim()).filter(Boolean);
+  const c = {
+    bands, date: $("mDate").value, doorsTime: $("mDoors").value, startTime: $("mStart").value,
+    venue: $("mVenue").value.trim(), city: $("mCity").value.trim(), state: $("mState").value.trim(),
+    country: $("mCountry").value.trim(), title: $("mTitle").value.trim(), status: $("mStatus").value, source: "manual",
+  };
+  if (!bands.length || !c.date) { $("mMsg").textContent = "Artists and date are required."; return; }
+  const r = await api("/api/concerts", { method: "POST", body: c });
+  $("mMsg").textContent = r.ok ? (r.data.created ? "Added." : "Already in your list.") : (r.data.error || "Couldn’t add it.");
+  $("mMsg").className = r.ok ? "msg ok" : "msg";
+  if (r.ok) await loadConcerts();
+};
+
+// ---------- import a file ----------
+function parseAnyDate(s) {
+  s = String(s || "").trim(); if (!s) return "";
+  let m;
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/))) { const y = +m[3] < 100 ? (+m[3] > 50 ? 1900 + +m[3] : 2000 + +m[3]) : +m[3]; return `${y}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`; }
+  const months = { jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11 };
+  if ((m = s.match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})/)) && m[1].toLowerCase() in months)
+    return `${m[3]}-${String(months[m[1].toLowerCase()] + 1).padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  return "";
+}
+function candidatesFromRows(rows, fields) {
+  const pick = (row, re) => { const f = fields.find(x => re.test(x)); return f ? String(row[f] || "").trim() : ""; };
+  return rows.map(row => {
+    const bandsRaw = pick(row, /band|artist|performer|lineup/i) || pick(row, /concert name|event/i);
+    const city = pick(row, /city|town/i), state = pick(row, /state|region/i), country = pick(row, /country/i);
+    return {
+      date: parseAnyDate(pick(row, /date/i)),
+      bands: bandsRaw.split(/\s+\/\s+|;|\|/).map(s => s.trim()).filter(Boolean),
+      title: pick(row, /concert name|event name|tour/i),
+      venue: pick(row, /venue/i), city, state, country,
+      place: [city, state || country].filter(Boolean).join(", "),
+      url: pick(row, /url|link/i).startsWith("https://") ? pick(row, /url|link/i) : "",
+      source: "imported",
+      startTime: pick(row, /^start time$/i), doorsTime: pick(row, /^doors?( time)?$/i),
+      status: /upcom/i.test(pick(row, /status/i)) ? "upcoming" : "past",
+    };
+  }).filter(c => c.date && (c.bands.length || c.title));
+}
+function candidatesFromIcs(text) {
+  const lines = text.replace(/\r?\n[ \t]/g, "").split(/\r?\n/);
+  const out = []; let cur = null;
+  const push = () => {
+    if (!cur?.date || !cur?.summary) return;
+    const at = cur.summary.lastIndexOf(" @ ");
+    const bands = (at >= 0 ? cur.summary.slice(0, at) : cur.summary).split(/\s+\/\s+/).map(s => s.trim()).filter(Boolean);
+    const venue = at >= 0 ? cur.summary.slice(at + 3).trim() : "";
+    let place = cur.location || "";
+    if (venue && place.startsWith(venue + ",")) place = place.slice(venue.length + 1).trim();
+    out.push({ date: cur.date, bands, venue, place, source: "calendar", externalId: cur.uid || "", startTime: cur.startTime || "", status: cur.date > TODAY ? "upcoming" : "past" });
+  };
+  for (const line of lines) {
+    if (line === "BEGIN:VEVENT") cur = {};
+    else if (line === "END:VEVENT") { push(); cur = null; }
+    else if (cur && line.includes(":")) {
+      const i = line.indexOf(":"), key = line.slice(0, i).split(";")[0].toUpperCase(), v = line.slice(i + 1);
+      if (key === "DTSTART") {
+        if (v.length === 8) cur.date = `${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}`;
+        else if (v.endsWith("Z")) { const d = new Date(Date.UTC(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6, 8), +v.slice(9, 11), +v.slice(11, 13))); cur.date = localKey(d); cur.startTime = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
+        else { cur.date = `${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}`; cur.startTime = `${v.slice(9, 11)}:${v.slice(11, 13)}`; }
+      } else if (key === "SUMMARY") cur.summary = v.trim();
+      else if (key === "LOCATION") cur.location = v.trim();
+      else if (key === "UID") cur.uid = v.trim();
+    }
+  }
+  return out;
+}
+$("impFile").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $("impMsg").textContent = "Reading…"; $("impMsg").className = "msg";
+  try {
+    let cands;
+    if (/\.ics$/i.test(f.name)) cands = candidatesFromIcs(await f.text());
+    else if (/\.xlsx$/i.test(f.name)) {
+      const wb = XLSX.read(await f.arrayBuffer(), { type: "array" });
+      const text = XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]]);
+      const p = Papa.parse(text.replace(/^﻿/, ""), { header: true, skipEmptyLines: true });
+      cands = candidatesFromRows(p.data, p.meta.fields || []);
+    } else {
+      const p = Papa.parse(await f.text().then(t => t.replace(/^﻿/, "")), { header: true, skipEmptyLines: true });
+      cands = candidatesFromRows(p.data, p.meta.fields || []);
+    }
+    const r = await api("/api/concerts/import", { method: "POST", body: { concerts: cands } });
+    $("impMsg").textContent = r.ok ? `Imported ${r.data.added} new concert(s); ${r.data.skipped} already had, ${r.data.invalid} couldn’t be read.` : (r.data.error || "Import failed.");
+    if (r.ok) { $("impMsg").className = "msg ok"; await loadConcerts(); }
+  } catch (err) {
+    $("impMsg").textContent = `Couldn’t read that file: ${err.message}`;
+  }
+  e.target.value = "";
+});
+
+// ---------- export, feed, profile ----------
+$("expCsv").onclick = async () => {
+  const r = await fetch(`${API()}/api/concerts/export.csv`, { credentials: "include" });
+  if (!r.ok) { $("exportMsg").textContent = "Download failed."; return; }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = "stubs-concerts.csv"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  $("exportMsg").textContent = "CSV downloaded.";
+};
+$("feedCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("feedUrl").textContent); $("exportMsg").textContent = "Calendar link copied."; }
+  catch (e) { $("exportMsg").textContent = "Copy this link: " + $("feedUrl").textContent; }
+};
+$("feedRotate").onclick = async () => {
+  if (!confirm("Old calendar link will stop working. Make a new one?")) return;
+  const r = await api("/api/me/feed-token/rotate", { method: "POST" });
+  if (r.ok) { updateFeedUi(r.data.feedPath); $("exportMsg").textContent = "New calendar link ready — update your calendar subscription."; }
+};
+$("profSave").onclick = async () => {
+  const r = await api("/api/me/profile", {
+    method: "PUT",
+    body: { displayName: $("pName").value.trim(), isPublic: $("pPublic").checked, publicSlug: $("pSlug").value.trim() },
+  });
+  $("profMsg").textContent = r.ok ? "Saved." : (r.data.error || "Couldn’t save.");
+  $("profMsg").className = r.ok ? "msg ok" : "msg";
+  if (r.ok) {
+    ME = r.data.user;
+    $("profLink").innerHTML = ME.isPublic ? `Public page: <a href="${API()}/api/public/${encodeURIComponent(ME.publicSlug)}" target="_blank" rel="noopener">${API()}/api/public/${esc(ME.publicSlug)}</a>` : "";
+  }
+};
+$("apiBaseSave").onclick = () => {
+  const v = $("apiBase").value.trim().replace(/\/$/, "");
+  if (v) localStorage.setItem("stubs.apiBase", v); else localStorage.removeItem("stubs.apiBase");
+  location.reload();
+};
+
+enterApp();
+</script>
+</body>
+</html>

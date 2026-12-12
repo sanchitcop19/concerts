@@ -101,6 +101,10 @@ Tap **Add show** (bottom right, on the website and in the iPhone app). Search th
 - **Treat the token as a repo credential**: anyone who has it can read and write this repo's contents, so don't share it, screenshot it, or commit it. When it expires (after 90 days — GitHub emails a warning first) the app says the token wasn't accepted; make a new one the same way and paste it in. To rotate or revoke early, go to https://github.com/settings/personal-access-tokens, **Revoke** the old token, then create its replacement and enter it on each device when the app asks.
 - Added shows can be removed from their show page.
 
+## Multi-user version (Cloudflare)
+
+Everything below is the personal, single-user site on GitHub Pages. For other people to have their own accounts and concert lists, there is a separate Cloudflare edition: a Worker API + D1 database (`cloudflare/`) and a public web app (`webapp/`) with sign-up, per-user private concerts, import, live Ticketmaster/Songkick/setlist.fm search (keys server-side), public-profile opt-in, and a private calendar-feed link per user. Setup is in [cloudflare/README.md](cloudflare/README.md); the iOS app switches to it by changing the one `STUBS_SITE_URL` line in `ios/project.yml`.
+
 ## iPhone app
 Two ways to get it on your phone:
 

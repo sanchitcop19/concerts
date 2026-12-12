@@ -1,0 +1,82 @@
+# Stubs for everyone (Cloudflare edition)
+
+The multi-user version of the site, running entirely on Cloudflare — no Supabase:
+
+- **`../webapp/`** — the website people open (sign up, their concerts, add/import, calendar feed). Deploy it with **Cloudflare Pages**.
+- **`src/index.js`** — the API (a **Worker**). Accounts, sessions, concerts in **D1** (Cloudflare's database), and live Ticketmaster/Songkick/setlist.fm search with the API keys kept server-side.
+- **`schema.sql`** — the database tables (users, sessions, concerts, password resets, rate limits).
+
+The personal site at the repo root (`index.html` on GitHub Pages, with `data/concerts.csv`) is unchanged and stays yours alone. This folder is the public product.
+
+Concerts are **private by default**. A user can optionally turn on a public page (`/api/public/<slug>`). Passwords are hashed (PBKDF2), session tokens are stored hashed, and each user gets a secret calendar-feed link they can rotate.
+
+## Set it up (about 15 minutes, once)
+
+You need a free Cloudflare account and [Wrangler](https://developers.cloudflare.com/workers/wrangler/install-and-configuration/):
+
+```sh
+npm install -g wrangler   # or use npx wrangler everywhere below
+wrangler login
+cd cloudflare              # this folder
+```
+
+1. **Create the database and load the tables**
+   ```sh
+   wrangler d1 create stubs
+   # paste the database_id it prints into wrangler.toml (replacing REPLACE_WITH_YOUR_D1_DATABASE_ID)
+   wrangler d1 execute stubs --remote --file=schema.sql
+   ```
+
+2. **Add the API keys (server-side secrets, never in the app)**
+   Get free keys: [Ticketmaster](https://developer.ticketmaster.com/), [Songkick](https://www.songkick.com/developer) (by application), [setlist.fm](https://www.setlist.fm/settings/api). Then:
+   ```sh
+   wrangler secret put TICKETMASTER_API_KEY
+   wrangler secret put SONGKICK_API_KEY      # optional but recommended
+   wrangler secret put SETLISTFM_API_KEY
+   ```
+   Optional password-reset email (free [Resend](https://resend.com) account, domain verified): `wrangler secret put RESEND_API_KEY` and `wrangler secret put MAIL_FROM`. Without these, reset requests still return success but no email is sent.
+
+3. **Deploy the API**
+   ```sh
+   wrangler deploy
+   ```
+   Note the `*.workers.dev` URL it prints.
+
+4. **Deploy the website**
+   Cloudflare dashboard → **Workers & Pages → Create → Pages → Upload assets**, upload the `webapp/` folder. Then either:
+   - **Simplest (separate domains):** in `webapp/config.js` set `window.STUBS_API_BASE` to your Worker URL, and in `wrangler.toml` set `ALLOWED_ORIGINS` to your Pages origin (e.g. `https://stubs.pages.dev`), then `wrangler deploy` again.
+   - **Same domain (nicer):** attach your domain to the Pages project, then add a **Workers Route** `yourdomain.com/api/*` → the `stubs-api` Worker. Leave `STUBS_API_BASE` empty and `ALLOWED_ORIGINS` empty.
+
+5. **Try it:** open the site, sign up, add a concert by search, by hand, or by importing a Concert Archives CSV. Done.
+
+Optional extras:
+
+- **Cloudflare Access login** instead of passwords: protect the `/api/*` route with Access, set `CF_ACCESS_ENABLED = "1"` in `wrangler.toml`, redeploy. Anyone who passes Access is signed in automatically by email; password accounts with the same email keep working.
+- **iPhone app:** in `ios/project.yml` set `STUBS_SITE_URL` to your app's domain, run `cd ios && xcodegen`, rebuild. (Until then the app keeps opening the personal site, as before.)
+
+## Run it locally
+
+```sh
+cd cloudflare
+wrangler d1 execute stubs --local --file=schema.sql
+wrangler dev            # terminal 1: API on http://localhost:8787 (add ALLOWED_ORIGINS=http://localhost:8000 to .dev.vars)
+python3 -m http.server 8000 --directory ../webapp   # terminal 2
+# in webapp/config.js set window.STUBS_API_BASE = "http://localhost:8787" for local testing only
+node --test tests/worker.test.mjs   # API tests (fake in-memory D1, no Cloudflare account needed)
+```
+
+## Cost
+
+Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a small public launch; the API keys above are free at personal scale. Mind Ticketmaster/setlist.fm daily limits — search is rate-limited per user in the Worker.
+
+## API at a glance
+
+| Route | What | Login needed |
+|---|---|---|
+| `POST /api/auth/signup`, `/login`, `/logout`, `/reset-request`, `/reset` | accounts & sessions (cookie) | — |
+| `GET /api/auth/me` · `PUT /api/me/profile` · `POST /api/me/feed-token/rotate` | me, public slug, calendar link | yes |
+| `GET/POST /api/concerts`, `POST /api/concerts/import`, `PUT/DELETE /api/concerts/:id` | my concerts (deduped per user) | yes |
+| `GET /api/concerts/export.csv` | download my concerts | yes |
+| `GET /api/feed/:token.ics` | subscribable calendar (token is the secret) | token |
+| `GET /api/public/:slug` | public profile if opted in | — |
+| `GET /api/search/ticketmaster\|songkick\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |

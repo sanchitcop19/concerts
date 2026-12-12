@@ -1,0 +1,66 @@
+-- Stubs multi-user database (Cloudflare D1 / SQLite).
+-- Apply once per environment:
+--   wrangler d1 execute stubs --remote --file=schema.sql
+-- Local dev:
+--   wrangler d1 execute stubs --local --file=schema.sql
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  -- NULL password_hash = account provisioned by Cloudflare Access (SSO), no local password.
+  password_hash TEXT,
+  password_salt TEXT,
+  display_name TEXT NOT NULL DEFAULT '',
+  public_slug TEXT UNIQUE,
+  is_public INTEGER NOT NULL DEFAULT 0,
+  feed_token TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  reset_at INTEGER NOT NULL
+);
+
+-- One row per concert a user saved, deduped per user by dedupe_key
+-- (source URL when known, else date|artists|venue fingerprint — see src/index.js).
+CREATE TABLE IF NOT EXISTS concerts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  dedupe_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual',
+  external_id TEXT NOT NULL DEFAULT '',
+  date TEXT NOT NULL,
+  bands TEXT NOT NULL DEFAULT '[]',
+  title TEXT NOT NULL DEFAULT '',
+  venue TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  place TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  start_time TEXT NOT NULL DEFAULT '',
+  doors_time TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'past',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(user_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_concerts_user_date ON concerts(user_id, date DESC);
