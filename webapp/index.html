@@ -753,7 +753,7 @@ async function loadDiscover(reset) {
     || `<p class="sub">No upcoming shows match those filters${city ? ` near ${esc(city)}` : ""} — try a wider date range or another city.</p>`;
   $("dcList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(DC.shows[+b.dataset.dc], b));
   $("dcList").querySelectorAll("[data-track]").forEach(b => b.onclick = () => trackArtist(b.dataset.track));
-  $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${near ? " near you" : r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}`;
+  $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${near ? " near you" : r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}${r.data.pagesFetched > 1 ? ` · ${r.data.pagesFetched} pages scanned` : ""}`;
   $("dcMore").classList.toggle("hidden", DC.shows.length >= DC.total);
 }
 $("dcGo").onclick = () => loadDiscover(true);

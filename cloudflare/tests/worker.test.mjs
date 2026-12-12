@@ -862,6 +862,70 @@ test("notification prefs and new-show digest alerts", async () => {
   } finally { globalThis.fetch = realFetch; }
 });
 
+test("discover coverage: pagination, metro radius, all segments, songkick merge", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SONGKICK_API_KEY: "skkey" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+
+  const tmEv = (id, name, date, venue, segment = "Music", genre = "Rock") => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    classifications: [{ segment: { name: segment }, genre: { name: genre } }],
+    _embedded: {
+      venues: [{ name: venue, city: { name: "New York" }, state: { name: "New York" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  const evRock = tmEv("tm-rock", "Glass Harbor", futureKey(10), "Neptune Theatre");
+  const evArts = tmEv("tm-arts", "Stage Play", futureKey(11), "Public Theater", "Arts & Theatre", "Drama");
+  const evJazz = tmEv("tm-jazz", "Jazz Cat", futureKey(12), "Blue Note", "Music", "Jazz");
+  const skEv = (id, band, venue, date) => ({
+    id, displayName: `${band} at ${venue}`, type: "Concert", uri: `https://www.songkick.com/concerts/${id}`,
+    start: { date, time: "20:00:00" },
+    venue: { displayName: venue, city: "New York" },
+    performance: [{ artist: { displayName: band }, billingIndex: 1 }],
+  });
+  const tmUrls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.includes("search/locations.json")) return { ok: true, status: 200, json: async () => ({ resultsPage: { results: { location: [{ metroArea: { id: 99, displayName: "New York" } }] } } }) };
+    if (u.includes("metro_areas/99/calendar.json")) return { ok: true, status: 200, json: async () => ({ resultsPage: { totalEntries: 2, results: { event: [
+      skEv(555, "SK Band", "Secret Club", futureKey(13)),
+      skEv(556, "Glass Harbor", "Neptune Theatre", futureKey(10)), // dup of the TM rock show
+    ] } } }) };
+    if (u.includes("app.ticketmaster.com")) {
+      tmUrls.push(u);
+      const page = Number(new URL(u).searchParams.get("page") || 0);
+      const events = page === 0 ? [evRock] : [evArts, evJazz];
+      return { ok: true, status: 200, json: async () => ({ _embedded: { events }, page: { totalPages: 2, number: page, totalElements: 3 } }) };
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    res = await call("/api/discover?city=New%20York&segment=all", { cookie });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const venues = body.shows.map(s => s.venue);
+    assert.ok(venues.includes("Public Theater"), "page-2 arts venue included when segment=all");
+    assert.ok(venues.includes("Blue Note"));
+    assert.ok(venues.includes("Secret Club"), "songkick-only venue merged in");
+    assert.equal(venues.filter(v => v === "Neptune Theatre").length, 1, "TM/SK duplicate collapsed");
+    assert.equal(body.pagesFetched, 2);
+    assert.match(tmUrls[0], /latlong=40\.7128%2C-74\.006/);
+    assert.match(tmUrls[0], /radius=25/);
+    assert.ok(!tmUrls[0].includes("city="), "metro radius replaces exact city matching");
+    assert.ok(!tmUrls[0].includes("classificationName"), "no segment pre-filter on the fetch");
+
+    res = await call("/api/discover?city=New%20York", { cookie }); // default segment=Music
+    const musicOnly = (await res.json()).shows;
+    assert.ok(!musicOnly.some(s => s.venue === "Public Theater"), "arts venue filtered out by segment=Music");
+    assert.ok(musicOnly.some(s => s.venue === "Secret Club"));
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {
   const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "test-tm-key" };
   const ctx = { waitUntil() {} };

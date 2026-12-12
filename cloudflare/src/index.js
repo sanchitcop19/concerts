@@ -986,6 +986,22 @@ function mapDiscoverEvent(ev) {
     currency: price?.currency || "", ticketStatus: ev.dates?.status?.code || "",
   };
 }
+// Major-metro centers (normalized city name -> [lat, long]). For these, Browse
+// searches a 25-mile radius instead of an exact city string, so suburban venues
+// (Brooklyn for NYC, Inglewood for LA, Rosemont for Chicago…) are included.
+const METROS = {
+  seattle: [47.6062, -122.3321], newyork: [40.7128, -74.006], newyorkcity: [40.7128, -74.006], brooklyn: [40.7128, -74.006],
+  chicago: [41.8781, -87.6298], losangeles: [34.0522, -118.2437], houston: [29.7604, -95.3698], phoenix: [33.4484, -112.074],
+  philadelphia: [39.9526, -75.1652], sanantonio: [29.4241, -98.4936], sandiego: [32.7157, -117.1611], dallas: [32.7767, -96.7971],
+  sanjose: [37.3387, -121.8853], austin: [30.2672, -97.7431], denver: [39.7392, -104.9903], boston: [42.3601, -71.0589],
+  sanfrancisco: [37.7749, -122.4194], washington: [38.9072, -77.0369], washingtondc: [38.9072, -77.0369], dc: [38.9072, -77.0369],
+  nashville: [36.1627, -86.7816], lasvegas: [36.1699, -115.1398], portland: [45.5152, -122.6784], atlanta: [33.749, -84.388],
+  miami: [25.7617, -80.1918], minneapolis: [44.9778, -93.265], detroit: [42.3314, -83.0458], charlotte: [35.2271, -80.8431],
+  raleigh: [35.7796, -78.6382], columbus: [39.9612, -82.9988], cleveland: [41.4993, -81.6945], pittsburgh: [40.4406, -79.9959],
+  stlouis: [38.627, -90.1994], kansascity: [39.0997, -94.5786], cincinnati: [39.1031, -84.512], sacramento: [38.5816, -121.4944],
+  orlando: [28.5383, -81.3792], tampa: [27.9506, -82.4572], saltlakecity: [40.7608, -111.891], richmond: [37.5407, -77.436],
+  milwaukee: [43.0389, -87.9065], baltimore: [39.2904, -76.6127], neworleans: [29.9511, -90.0715], memphis: [35.1495, -90.049],
+};
 async function handleDiscover(request, env, user, url) {
   if (!env.TICKETMASTER_API_KEY) return err(request, env, 503, "Browse isn’t configured on the server yet (TICKETMASTER_API_KEY missing).");
   if (!(await checkRate(env.DB, `discover:${user.id}`, 30, 60_000))) return err(request, env, 429, "Browsing is rate-limited — wait a moment.");
@@ -997,7 +1013,9 @@ async function handleDiscover(request, env, user, url) {
     if (!Number.isFinite(la) || !Number.isFinite(lo) || la < -90 || la > 90 || lo < -180 || lo > 180) return err(request, env, 400, "Invalid coordinates.");
     latlong = `${la},${lo}`;
   }
-  const city = latlong ? "" : (url.searchParams.get("city") || taste.cities[0] || "").trim();
+  let city = latlong ? "" : (url.searchParams.get("city") || taste.cities[0] || "").trim();
+  const metro = !latlong && city ? METROS[normKey(city)] : null;
+  if (metro && !latlong) latlong = `${metro[0]},${metro[1]}`;
   const qText = (url.searchParams.get("q") || "").trim();
   const genre = (url.searchParams.get("genre") || "").trim();
   const segment = (url.searchParams.get("segment") || "Music").trim();
@@ -1008,24 +1026,72 @@ async function handleDiscover(request, env, user, url) {
   const from = url.searchParams.get("from") || todayKey();
   const to = url.searchParams.get("to") || new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10);
   const cacheKey = "discover:" + await sha256hex(JSON.stringify({ city: city.toLowerCase(), latlong: latlong ? latlong.split(",").map(v => Number(v).toFixed(2)).join(",") : null, q: qText.toLowerCase(), segment, maxPrice, weekendOnly, from, to }));
-  let pool = null;
+  let pool = null, pagesFetched = 0;
   if (url.searchParams.get("refresh") !== "1") {
     const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
-    if (hit?.payload) { try { pool = JSON.parse(hit.payload).events || []; } catch (e) { pool = null; } }
+    if (hit?.payload) {
+      try {
+        const cached = JSON.parse(hit.payload);
+        pool = cached.events || []; pagesFetched = cached.pagesFetched || 0;
+      } catch (e) { pool = null; }
+    }
   }
   if (!pool) {
-    const p = new URLSearchParams({
-      apikey: env.TICKETMASTER_API_KEY, size: "100", page: "0", sort: "date,asc",
-      startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
-    });
-    if (latlong) p.set("latlong", latlong);
-    else if (city) p.set("city", city);
-    if (qText) p.set("keyword", qText);
-    if (segment && segment !== "all") p.set("classificationName", segment);
-    const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
-    if (!upstream?.ok) return err(request, env, 502, `Ticketmaster browse failed (${upstream ? `HTTP ${upstream.status}` : "network error"}).`);
-    const j = await upstream.json().catch(() => ({}));
-    pool = (j._embedded?.events || []).map(mapDiscoverEvent).filter(Boolean).filter(c => {
+    // Exhaustive Ticketmaster pull: every page (cap 10 x 100), no classification
+    // pre-filter (segment is applied below as a post-filter), metro radius when
+    // the city is a known metro so suburban venues are included.
+    const tmEvents = [];
+    for (let page = 0; page < 10; page++) {
+      const p = new URLSearchParams({
+        apikey: env.TICKETMASTER_API_KEY, size: "100", page: String(page), sort: "date,asc",
+        startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
+      });
+      if (latlong) { p.set("latlong", latlong); p.set("radius", "25"); p.set("unit", "miles"); }
+      else if (city) p.set("city", city);
+      if (qText) p.set("keyword", qText);
+      const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+      if (!upstream?.ok) {
+        if (page === 0) return err(request, env, 502, `Ticketmaster browse failed (${upstream ? `HTTP ${upstream.status}` : "network error"}).`);
+        break;
+      }
+      const j = await upstream.json().catch(() => ({}));
+      const evs = j._embedded?.events || [];
+      tmEvents.push(...evs);
+      pagesFetched++;
+      const totalPages = j.page?.totalPages ?? 1;
+      if (!evs.length || page + 1 >= totalPages) break;
+    }
+    let mapped = tmEvents.map(mapDiscoverEvent).filter(Boolean);
+    // Merge Songkick's separate inventory (indie venues Ticketmaster may not list),
+    // deduped against Ticketmaster by date+venue+artists fingerprint.
+    if (env.SONGKICK_API_KEY && city) {
+      try {
+        const locRes = await fetch(`https://api.songkick.com/api/3.0/search/locations.json?${new URLSearchParams({ apikey: env.SONGKICK_API_KEY, query: city })}`).catch(() => null);
+        if (locRes?.ok) {
+          const lj = await locRes.json().catch(() => ({}));
+          const locs = lj.resultsPage?.results?.location || [];
+          const metroId = (locs.find(l => l.metroArea?.id) || locs[0])?.metroArea?.id;
+          if (metroId) {
+            const skMapped = [];
+            for (let pg = 1; pg <= 2; pg++) {
+              const calRes = await fetch(`https://api.songkick.com/api/3.0/metro_areas/${metroId}/calendar.json?${new URLSearchParams({ apikey: env.SONGKICK_API_KEY, per_page: "100", page: String(pg) })}`).catch(() => null);
+              if (!calRes?.ok) break;
+              const cj = await calRes.json().catch(() => ({}));
+              const evs = cj.resultsPage?.results?.event || [];
+              for (const ev of evs) {
+                const base = mapSongkickEvent(ev);
+                if (base && base.date >= from && base.date <= to) skMapped.push({ ...base, genre: "", segment: "Music", priceMin: null, priceMax: null, currency: "", ticketStatus: "" });
+              }
+              if (evs.length < 100) break;
+            }
+            const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+            const tmFps = new Set(mapped.map(fp));
+            mapped = [...mapped, ...skMapped.filter(c => !tmFps.has(fp(c)))];
+          }
+        }
+      } catch (e) { /* Songkick is best-effort enrichment; Ticketmaster pool stands */ }
+    }
+    pool = mapped.filter(c => {
       if (c.status === "cancelled") return false;
       if (segment && segment !== "all" && c.segment && normKey(c.segment) !== normKey(segment)) return false;
       if (qText && ![c.title, c.venue, c.place, ...(c.bands || [])].join(" ").toLowerCase().includes(qText.toLowerCase())) return false;
@@ -1033,7 +1099,7 @@ async function handleDiscover(request, env, user, url) {
       if (weekendOnly) { const dow = new Date(`${c.date}T12:00:00Z`).getUTCDay(); if (dow !== 0 && dow !== 6) return false; }
       return true;
     });
-    await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify({ events: pool }), now() + 3600_000, now()).catch(() => {});
+    await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify({ events: pool, pagesFetched }), now() + 3600_000, now()).catch(() => {});
   }
   const gCounts = new Map();
   for (const c of pool) if (c.genre) gCounts.set(c.genre, (gCounts.get(c.genre) || 0) + 1);
@@ -1060,7 +1126,7 @@ async function handleDiscover(request, env, user, url) {
   const total = results.length;
   const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
-  return respond(request, env, { shows: results.slice(offset, offset + limit), total, genres, city: city || null, configured: { ticketmaster: true } });
+  return respond(request, env, { shows: results.slice(offset, offset + limit), total, genres, city: city || null, pagesFetched, poolSize: pool.length, configured: { ticketmaster: true } });
 }
 // ---------- notification preferences + new-show alerts ----------
 async function getPrefs(db, userId) {

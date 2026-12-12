@@ -57,6 +57,17 @@ Optional extras:
 - **Cloudflare Access login** instead of passwords: protect the `/api/*` route with Access, set `CF_ACCESS_ENABLED = "1"` in `wrangler.toml`, redeploy. Anyone who passes Access is signed in automatically by email; password accounts with the same email keep working.
 - **iPhone app:** in `ios/project.yml` set `STUBS_SITE_URL` to your app's domain, run `cd ios && xcodegen`, rebuild. (Until then the app keeps opening the personal site, as before.)
 
+## Venue coverage audit
+
+`venues.json` is an independent checklist of major venues per metro (Seattle, New York, Chicago, Los Angeles in depth, plus ~35 other metros). Once the Ticketmaster/Songkick keys are set, verify coverage against the live API:
+
+```sh
+STUBS_EMAIL=you@example.com STUBS_PASSWORD=... node scripts/audit-venues.mjs            # all metros
+STUBS_EMAIL=you@example.com STUBS_PASSWORD=... node scripts/audit-venues.mjs "" Seattle "New York"
+```
+
+It logs in, pages through each metro's Discover feed (180 days, all segments), and reports which checklist venues never appear. A venue can be legitimately absent if it has no listed shows in the window — the audit catches the systematic gaps (pagination, city matching, classification filters), which the fetcher is built to avoid: all TM pages (cap 10×100), no classification pre-filter, 25-mile metro radius instead of exact city strings, and Songkick's separate inventory merged in when configured.
+
 ## Run it locally
 
 ```sh
@@ -90,6 +101,6 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET /api/spotify/connect`, `/callback`, `/status`; `DELETE /api/spotify` | link Spotify (top artists → recommendations), tokens encrypted | yes |
 | `GET /api/recommendations?refresh=1` | taste profile (concert history + Spotify) + scored upcoming shows near your cities, 6h cached | yes |
 | `POST /api/concerts/:id/setlist-playlist` | build (once, then reuse) a private Spotify playlist from that show’s setlist.fm setlist; needs the user’s Spotify connection + `SETLISTFM_API_KEY` | yes |
-| `GET /api/discover?city=&lat=&long=&q=&genre=&segment=&maxPrice=&weekend=&sort=&from=&to=` | browse upcoming shows: filters, genre facets, sorts (date/name/venue/city/genre/price); lat/long = near-me | yes |
+| `GET /api/discover?city=&lat=&long=&q=&genre=&segment=&maxPrice=&weekend=&sort=&from=&to=` | browse upcoming shows: filters, genre facets, sorts (date/name/venue/city/genre/price); lat/long = near-me; exhaustive TM pagination + 25-mile metro radius, Songkick inventory merged when its key is set | yes |
 | `GET/PUT /api/decisions` | interested / going / hidden decisions per show (hidden steers Discover + Recommendations) | yes |
 | `GET/PUT /api/notifications/prefs` | notification settings: Going reminders (toggle + 0–7 day lead), new-show alerts, tracked artists, alert cities | yes |
