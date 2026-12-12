@@ -101,6 +101,37 @@
     <div id="stats"></div>
 
     <div class="card">
+      <h2 style="margin-top:0">Browse upcoming shows</h2>
+      <div class="grid">
+        <label class="fld">City<input id="dcCity" placeholder="Your usual city"></label>
+        <label class="fld">Search artists / venues<input id="dcQ" placeholder="Optional"></label>
+        <label class="fld">When<select id="dcWhen">
+          <option value="7">This week</option><option value="30">Next 30 days</option>
+          <option value="90" selected>Next 90 days</option><option value="180">Next 6 months</option>
+        </select></label>
+        <label class="fld">Type<select id="dcSegment">
+          <option value="Music" selected>Music</option><option value="all">Everything</option>
+          <option value="Arts & Theatre">Arts &amp; Theatre</option><option value="Sports">Sports</option>
+        </select></label>
+        <label class="fld">Genre<select id="dcGenre"><option value="">All genres</option></select></label>
+        <label class="fld">Sort by<select id="dcSort">
+          <option value="date" selected>Date (soonest)</option><option value="name">Artist A–Z</option>
+          <option value="venue">Venue</option><option value="city">City</option><option value="genre">Genre</option>
+          <option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option>
+        </select></label>
+        <label class="fld">Max price (optional)<input id="dcMaxPrice" type="number" min="0" placeholder="Any"></label>
+      </div>
+      <label class="row" style="margin-top:10px"><input id="dcWeekend" type="checkbox" style="width:auto"> Weekends only</label>
+      <div class="row" style="margin-top:10px">
+        <button id="dcGo" class="primary" type="button">Browse shows</button>
+        <span id="dcMeta" class="sub"></span>
+      </div>
+      <p class="msg" id="dcMsg"></p>
+      <div id="dcList"></div>
+      <button id="dcMore" class="hidden" type="button" style="margin-top:10px">Show more</button>
+    </div>
+
+    <div class="card">
       <h2 style="margin-top:0">Recommended for you</h2>
       <p class="sub" id="recTaste">Upcoming shows from artists you see a lot — and your Spotify top artists if you connect it — near your usual cities.</p>
       <div class="row">
@@ -158,6 +189,13 @@
       <p class="sub">Concert Archives spreadsheet (.csv/.xlsx), a similar CSV, or a calendar (.ics). Duplicates are skipped.</p>
       <label class="fld">Choose a file<input id="impFile" type="file" accept=".csv,.xlsx,.ics"></label>
       <p class="msg" id="impMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0">My picks</h2>
+      <p class="sub">Shows you marked Interested or Going while browsing. Going also adds the show to your concerts and calendar.</p>
+      <div id="picksList"></div>
+      <div id="hiddenBox"></div>
     </div>
 
     <h2>Your concerts</h2>
@@ -311,6 +349,8 @@ async function enterApp() {
   await loadCalendar();
   loadSpotifyStatus();
   loadRecommendations(false);
+  loadDiscover(true);
+  loadPicks();
 }
 function updateFeedUi(feedPath) { $("feedUrl").textContent = feedPath ? `${API()}${feedPath}` : "—"; }
 async function loadConcerts() {
@@ -559,6 +599,7 @@ async function loadRecommendations(refresh) {
   if (!r.ok) { $("recMsg").textContent = r.data.error || "Recommendations failed."; return; }
   RECS = r.data.recommendations || [];
   const t = r.data.taste || {};
+  TASTE_CITIES = t.cities || [];
   const parts = [];
   if (t.concertArtists?.length) parts.push(`From your concerts: ${t.concertArtists.slice(0, 5).map(a => `${a.name} ×${a.count}`).join(", ")}`);
   if (t.spotifyArtists?.length) parts.push(`Spotify: ${t.spotifyArtists.slice(0, 5).join(", ")}`);
@@ -579,6 +620,11 @@ async function loadRecommendations(refresh) {
         ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
         <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
         <div>${(c.reasons || []).slice(0, 3).map(x => `<span class="badge">${esc(x)}</span>`).join(" ")}</div>
+        <div class="row" style="margin-top:6px">
+          <button type="button" data-dec="interested" data-rec="${i}" class="${c.decision === "interested" ? "seg-on" : ""}">Interested</button>
+          <button type="button" data-dec="going" data-rec="${i}" class="${c.decision === "going" ? "seg-on" : ""}">Going</button>
+          <button type="button" data-dec="hidden" data-rec="${i}">Hide</button>
+        </div>
       </div>
       ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}
       <button type="button" data-addrec="${i}">Add</button>
@@ -591,8 +637,133 @@ async function loadRecommendations(refresh) {
     if (res.ok) { b.textContent = res.data.created ? "Added ✓" : "Already added"; b.disabled = true; await loadConcerts(); }
     else { $("recMsg").textContent = res.data.error || "Couldn’t add that one."; }
   });
+  $("recList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(RECS[+b.dataset.rec], b));
 }
 $("recRefresh").onclick = () => loadRecommendations(true);
+
+// ---------- decisions (Interested / Going / Hide) + Discover browsing + My picks ----------
+let TASTE_CITIES = [];
+let DC = { shows: [], total: 0, offset: 0, loading: false };
+async function applyDecision(cand, btn) {
+  const target = btn.dataset.dec;
+  const chosen = cand.decision === target ? null : target;
+  if (chosen === "going") {
+    const { score, reasons, matchedSeeds, decision, genre, segment, priceMin, priceMax, currency, ticketStatus, ...candidate } = cand;
+    const added = await api("/api/concerts", { method: "POST", body: candidate });
+    if (!added.ok) { $("dcMsg").textContent = added.data.error || "Couldn’t save that show."; return; }
+  }
+  const r = await api("/api/decisions", { method: "PUT", body: { candidate: cand, decision: chosen } });
+  if (!r.ok) { $("dcMsg").textContent = r.data.error || "Couldn’t save that decision."; return; }
+  cand.decision = r.data.decision;
+  const card = btn.closest(".concert");
+  if (chosen === "hidden") {
+    card?.remove();
+  } else {
+    card?.querySelectorAll("[data-dec]").forEach(x => x.classList.toggle("seg-on", x.dataset.dec === cand.decision));
+  }
+  loadPicks();
+  if (chosen === "going") loadConcerts();
+}
+function decisionButtons(c, idxAttr) {
+  return `<div class="row" style="margin-top:6px">
+    <button type="button" data-dec="interested" ${idxAttr} class="${c.decision === "interested" ? "seg-on" : ""}">Interested</button>
+    <button type="button" data-dec="going" ${idxAttr} class="${c.decision === "going" ? "seg-on" : ""}">Going</button>
+    <button type="button" data-dec="hidden" ${idxAttr}>Hide</button>
+  </div>`;
+}
+function showCardHtml(c, innerExtra) {
+  const d = new Date(c.date + "T12:00");
+  const times = [c.doorsTime ? `Doors ${clock(c.doorsTime)}` : "", c.startTime ? `Show ${clock(c.startTime)}` : ""].filter(Boolean).join(" · ");
+  const badges = [
+    c.genre ? `<span class="badge">${esc(c.genre)}</span>` : "",
+    c.priceMin != null ? `<span class="badge">from ${esc(c.currency || "$")}${c.priceMin}</span>` : "",
+  ].filter(Boolean).join(" ");
+  return `<div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
+    <div class="main">
+      <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+      ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
+      <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
+      ${innerExtra || ""}
+      ${badges ? `<div style="margin-top:4px">${badges}</div>` : ""}
+    </div>`;
+}
+function populateGenres(list) {
+  const sel = $("dcGenre"), cur = sel.value;
+  sel.innerHTML = `<option value="">All genres</option>` + (list || []).map(g => `<option value="${esc(g.name)}" ${g.name === cur ? "selected" : ""}>${esc(g.name)} (${g.count})</option>`).join("");
+}
+async function loadDiscover(reset) {
+  if (DC.loading) return;
+  DC.loading = true;
+  if (reset) { DC.offset = 0; DC.shows = []; }
+  const city = $("dcCity").value.trim() || TASTE_CITIES[0] || "";
+  if (city && !$("dcCity").value.trim()) $("dcCity").value = city;
+  const days = +$("dcWhen").value || 90;
+  const p = new URLSearchParams({
+    from: localKey(new Date()), to: localKey(new Date(Date.now() + days * 864e5)),
+    limit: "30", offset: String(DC.offset), segment: $("dcSegment").value, sort: $("dcSort").value,
+  });
+  if (city) p.set("city", city);
+  if ($("dcQ").value.trim()) p.set("q", $("dcQ").value.trim());
+  if ($("dcGenre").value) p.set("genre", $("dcGenre").value);
+  if ($("dcMaxPrice").value) p.set("maxPrice", $("dcMaxPrice").value);
+  if ($("dcWeekend").checked) p.set("weekend", "1");
+  $("dcMsg").textContent = "";
+  const r = await api(`/api/discover?${p}`);
+  DC.loading = false;
+  if (!r.ok) { $("dcMsg").textContent = r.data.error || "Browse failed."; return; }
+  DC.total = r.data.total;
+  const fresh = r.data.shows || [];
+  DC.shows = reset ? fresh : [...DC.shows, ...fresh.filter(n => !DC.shows.some(s => s.externalId && s.externalId === n.externalId))];
+  DC.offset = DC.shows.length;
+  populateGenres(r.data.genres);
+  $("dcList").innerHTML = DC.shows.map((c, i) =>
+    `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}</div>`).join("")
+    || `<p class="sub">No upcoming shows match those filters${city ? ` near ${esc(city)}` : ""} — try a wider date range or another city.</p>`;
+  $("dcList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(DC.shows[+b.dataset.dc], b));
+  $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}`;
+  $("dcMore").classList.toggle("hidden", DC.shows.length >= DC.total);
+}
+$("dcGo").onclick = () => loadDiscover(true);
+$("dcMore").onclick = () => loadDiscover(false);
+for (const id of ["dcWhen", "dcSegment", "dcGenre", "dcSort", "dcWeekend"]) $(id).onchange = () => loadDiscover(true);
+$("dcCity").onchange = () => loadDiscover(true);
+$("dcMaxPrice").onchange = () => loadDiscover(true);
+$("dcQ").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); loadDiscover(true); } });
+
+let PICKS = [];
+async function loadPicks() {
+  const r = await api("/api/decisions");
+  if (!r.ok) return;
+  PICKS = r.data.decisions || [];
+  const active = PICKS.filter(d => d.decision === "interested" || d.decision === "going")
+    .sort((a, b) => (a.snapshot.date || "").localeCompare(b.snapshot.date || ""));
+  const hidden = PICKS.filter(d => d.decision === "hidden");
+  $("picksList").innerHTML = active.map(d => {
+    const c = { ...d.snapshot, decision: d.decision };
+    return `<div class="concert">${showCardHtml(c, `<div><span class="badge">${esc(d.decision)}</span></div>`)}
+      ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}
+      <button type="button" data-pickdec="going" data-pick="${esc(d.identityKey)}" class="${d.decision === "going" ? "seg-on" : ""}">Going</button>
+      <button type="button" data-pickdec="interested" data-pick="${esc(d.identityKey)}" class="${d.decision === "interested" ? "seg-on" : ""}">Interested</button>
+      <button type="button" data-pickdec="hidden" data-pick="${esc(d.identityKey)}">Hide</button>
+    </div>`;
+  }).join("") || `<p class="sub">Nothing shortlisted yet — tap Interested or Going on any show in Browse or Recommended.</p>`;
+  $("picksList").querySelectorAll("[data-pickdec]").forEach(b => b.onclick = () => {
+    const d = PICKS.find(x => x.identityKey === b.dataset.pick);
+    if (!d) return;
+    b.dataset.dec = b.dataset.pickdec;
+    applyDecision({ ...d.snapshot, decision: d.decision }, b);
+  });
+  $("hiddenBox").innerHTML = hidden.length
+    ? `<p class="sub" style="margin-top:10px">Hidden (${hidden.length}): ${hidden.map(d => `${esc((d.snapshot.bands || []).join(" / ") || d.snapshot.title || d.identityKey)} <button type="button" data-unhide="${esc(d.identityKey)}">Unhide</button>`).join(" · ")}</p>` : "";
+  $("hiddenBox").querySelectorAll("[data-unhide]").forEach(b => b.onclick = async () => {
+    const d = PICKS.find(x => x.identityKey === b.dataset.unhide);
+    if (!d) return;
+    await api("/api/decisions", { method: "PUT", body: { candidate: d.snapshot, decision: null } });
+    await loadPicks();
+    loadDiscover(true);
+    loadRecommendations(false);
+  });
+}
 
 // ---------- connected calendar (paste a secret iCal link; syncs hourly + on demand) ----------
 async function loadCalendar() {

@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,6 +35,7 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from show_decisions")) return this.decisions.filter(r => r.user_id === a[0]);
     if (s.includes("from setlist_playlists")) return this.setlists.filter(r => r.user_id === a[0] && r.concert_id === a[1]);
     if (s.includes("from spotify_tokens")) return this.spotify.filter(r => r.user_id === a[0]);
     if (s.includes("from recommendations_cache")) return this.recCache.filter(r => r.user_id === a[0] && r.cache_key === a[1] && r.expires_at > a[2]);
@@ -90,6 +91,12 @@ class FakeDB {
       const row = { user_id: a[0], cache_key: a[1], payload: a[2], expires_at: a[3], created_at: a[4] };
       const i = this.recCache.findIndex(r => r.user_id === a[0] && r.cache_key === a[1]);
       if (i >= 0) this.recCache[i] = row; else this.recCache.push(row);
+    } else if (s.startsWith("insert into show_decisions")) {
+      const row = { user_id: a[0], identity_key: a[1], decision: a[2], snapshot: a[3], created_at: a[4], updated_at: a[5] };
+      const i = this.decisions.findIndex(r => r.user_id === a[0] && r.identity_key === a[1]);
+      if (i >= 0) this.decisions[i] = { ...this.decisions[i], ...row, created_at: this.decisions[i].created_at }; else this.decisions.push(row);
+    } else if (s.startsWith("delete from show_decisions")) {
+      this.decisions = this.decisions.filter(r => !(r.user_id === a[0] && r.identity_key === a[1]));
     } else if (s.startsWith("insert into setlist_playlists")) {
       const keys = ["user_id", "concert_id", "spotify_playlist_id", "playlist_url", "song_count", "created_at"];
       this.setlists.push(Object.fromEntries(keys.map((k, i) => [k, a[i]])));
@@ -579,6 +586,96 @@ test("setlist playlist: setlist.fm songs matched on Spotify, created once", asyn
     // no setlist posted -> clear 404
     res = await call(`/api/concerts/${unknown.id}/setlist-playlist`, { method: "POST", cookie });
     assert.equal(res.status, 404);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("discover filters/sorts and decisions (interested/going/hidden)", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  await call("/api/concerts", { method: "POST", cookie, body: { date: "2024-01-10", bands: ["Glass Harbor"], venue: "Hall A", city: "Seattle" } });
+
+  const nextDow = (dow, weeks = 0) => {
+    const today = new Date();
+    const add = ((dow + 7 - today.getUTCDay()) % 7) + weeks * 7;
+    return new Date(Date.now() + add * 864e5).toISOString().slice(0, 10);
+  };
+  const tmEv = (id, name, date, city, genre, price) => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    classifications: [{ segment: { name: "Music" }, genre: { name: genre } }],
+    priceRanges: [{ min: price, max: price + 20, currency: "USD" }],
+    _embedded: {
+      venues: [{ name: "Neptune Theatre", city: { name: city }, state: { name: "Washington" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  const evRock = tmEv("tm-rock", "Glass Harbor", nextDow(6, 0), "Seattle", "Rock", 80);
+  const evPop = tmEv("tm-pop", "Pop Star", nextDow(1, 0), "Seattle", "Pop", 40);
+  const evJazz = tmEv("tm-jazz", "Jazz Cat", nextDow(6, 1), "Portland", "Jazz", 120);
+  let tmCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    tmCalls++;
+    return { ok: true, status: 200, json: async () => ({ _embedded: { events: [evRock, evPop, evJazz] } }) };
+  };
+  try {
+    res = await call("/api/discover", { cookie });
+    assert.equal(res.status, 200);
+    let body = await res.json();
+    assert.equal(body.total, 3);
+    assert.equal(body.city, "Seattle"); // inferred from history when not given
+    assert.ok(body.genres.some(g => g.name === "Rock" && g.count === 1));
+    assert.equal(tmCalls, 1);
+
+    res = await call("/api/discover?genre=Rock", { cookie });
+    body = await res.json();
+    assert.deepEqual(body.shows.map(s => s.externalId), ["tm-rock"]);
+    assert.equal(tmCalls, 1); // genre filter rides the cached pool
+
+    res = await call("/api/discover?sort=price-low", { cookie });
+    assert.deepEqual((await res.json()).shows.map(s => s.externalId), ["tm-pop", "tm-rock", "tm-jazz"]);
+
+    res = await call("/api/discover?maxPrice=50", { cookie });
+    assert.deepEqual((await res.json()).shows.map(s => s.externalId), ["tm-pop"]);
+
+    res = await call("/api/discover?weekend=1", { cookie });
+    const weekendShows = (await res.json()).shows;
+    assert.deepEqual(weekendShows.map(s => s.externalId).sort(), ["tm-jazz", "tm-rock"]);
+    for (const s of weekendShows) assert.ok([0, 6].includes(new Date(`${s.date}T12:00:00Z`).getUTCDay()));
+
+    // decisions: interested annotates, hidden removes (and un-hiding restores)
+    res = await call("/api/discover?genre=Rock", { cookie });
+    const rock = (await res.json()).shows[0];
+    res = await call("/api/decisions", { method: "PUT", cookie, body: { candidate: rock, decision: "interested" } });
+    assert.equal((await res.json()).decision, "interested");
+    res = await call("/api/discover?genre=Rock", { cookie });
+    assert.equal((await res.json()).shows[0].decision, "interested");
+
+    res = await call("/api/discover?genre=Pop", { cookie });
+    const pop = (await res.json()).shows[0];
+    res = await call("/api/decisions", { method: "PUT", cookie, body: { candidate: pop, decision: "hidden" } });
+    assert.equal(res.status, 200);
+    res = await call("/api/discover", { cookie });
+    assert.ok(!(await res.json()).shows.some(s => s.externalId === "tm-pop"), "hidden show leaves Discover");
+
+    // hidden also steers recommendations
+    res = await call("/api/recommendations", { cookie });
+    let recIds = (await res.json()).recommendations.map(r => r.externalId);
+    assert.ok(!recIds.includes("tm-pop"));
+    assert.ok(recIds.includes("tm-rock"));
+
+    res = await call("/api/decisions", { method: "PUT", cookie, body: { candidate: pop, decision: null } });
+    assert.equal((await res.json()).decision, null);
+    res = await call("/api/discover?genre=Pop", { cookie });
+    assert.equal((await res.json()).shows.length, 1);
+
+    res = await call("/api/decisions", { cookie });
+    const decisions = (await res.json()).decisions;
+    assert.deepEqual(decisions.map(d => [d.identityKey, d.decision]), [["ticketmaster:tm-rock", "interested"]]);
+    assert.equal(decisions[0].snapshot.bands[0], "Glass Harbor");
   } finally { globalThis.fetch = realFetch; }
 });
 

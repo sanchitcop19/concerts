@@ -71,6 +71,18 @@ CREATE TABLE IF NOT EXISTS spotify_tokens (
   updated_at INTEGER NOT NULL
 );
 
+-- Per-show decisions from browsing: interested | going | hidden.
+-- identity_key is "<source>:<externalId>" or the concert dedupe fingerprint.
+CREATE TABLE IF NOT EXISTS show_decisions (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  identity_key TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('interested', 'going', 'hidden')),
+  snapshot TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, identity_key)
+);
+
 -- Spotify "setlist playlist" created for a concert (one per user+concert, reused).
 CREATE TABLE IF NOT EXISTS setlist_playlists (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

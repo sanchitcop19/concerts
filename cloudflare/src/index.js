@@ -27,6 +27,9 @@
 //   POST            /api/concerts/:id/setlist-playlist
 //                                                    build a Spotify playlist from that show's
 //                                                    setlist.fm setlist (created once, then reused)
+//   GET             /api/discover?...              browse upcoming Ticketmaster shows with
+//                                                    city/genre/type/price/weekend filters + sorts
+//   GET|PUT         /api/decisions                 my interested/going/hidden decisions
 //
 // Secrets (wrangler secret put): TICKETMASTER_API_KEY, SONGKICK_API_KEY,
 // SETLISTFM_API_KEY, RESEND_API_KEY + MAIL_FROM (optional, password-reset email).
@@ -263,6 +266,9 @@ const q = {
   updateDisplayName: "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
   spotGet: "SELECT * FROM spotify_tokens WHERE user_id = ?",
   spotPut: "INSERT INTO spotify_tokens (user_id,spotify_user_id,display_name,access_token_enc,refresh_token_enc,expires_at,top_artists,top_genres,scopes,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET spotify_user_id = excluded.spotify_user_id, display_name = excluded.display_name, access_token_enc = excluded.access_token_enc, refresh_token_enc = excluded.refresh_token_enc, expires_at = excluded.expires_at, top_artists = excluded.top_artists, top_genres = excluded.top_genres, scopes = excluded.scopes, updated_at = excluded.updated_at",
+  decGetAll: "SELECT * FROM show_decisions WHERE user_id = ? ORDER BY updated_at DESC",
+  decPut: "INSERT INTO show_decisions (user_id,identity_key,decision,snapshot,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,identity_key) DO UPDATE SET decision = excluded.decision, snapshot = excluded.snapshot, updated_at = excluded.updated_at",
+  decDel: "DELETE FROM show_decisions WHERE user_id = ? AND identity_key = ?",
   setlistGet: "SELECT * FROM setlist_playlists WHERE user_id = ? AND concert_id = ?",
   setlistPut: "INSERT INTO setlist_playlists (user_id,concert_id,spotify_playlist_id,playlist_url,song_count,created_at) VALUES (?,?,?,?,?,?)",
   spotDel: "DELETE FROM spotify_tokens WHERE user_id = ?",
@@ -648,6 +654,7 @@ async function computeTaste(db, userId) {
 }
 async function handleRecommendations(request, env, user, url) {
   const taste = await computeTaste(env.DB, user.id);
+  const decisionsMap = await loadDecisions(env.DB, user.id);
   const spotify = await loadSpotify(env, user.id);
   // Interleave Spotify and concert-history seeds so neither source alone fills the slate.
   const seeds = [];
@@ -675,7 +682,13 @@ async function handleRecommendations(request, env, user, url) {
   const refresh = url.searchParams.get("refresh") === "1";
   if (!refresh) {
     const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
-    if (hit?.payload) { try { return respond(request, env, JSON.parse(hit.payload)); } catch (e) { /* refetch below */ } }
+    if (hit?.payload) {
+      try {
+        const cached = JSON.parse(hit.payload);
+        cached.recommendations = applyDecisions(cached.recommendations || [], decisionsMap);
+        return respond(request, env, cached);
+      } catch (e) { /* refetch below */ }
+    }
   }
   if (!env.TICKETMASTER_API_KEY || !seeds.length) {
     const payload = { taste: tasteOut, recommendations: [], configured };
@@ -720,13 +733,15 @@ async function handleRecommendations(request, env, user, url) {
       }
     }
   }
-  const recommendations = [...byId.values()]
+  const scored = [...byId.values()]
     .sort((a, b) => b.score - a.score || a.date.localeCompare(b.date))
     .slice(0, 24)
     .map(({ matchedSeeds, ...c }) => ({ ...c, matchedSeeds: [...new Set(matchedSeeds)] }));
-  const payload = { taste: tasteOut, recommendations, configured };
+  // Cache the pre-decision list; hidden/interested state is applied per request,
+  // so hiding or un-hiding takes effect immediately even on a cache hit.
+  const payload = { taste: tasteOut, recommendations: scored, configured };
   await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify(payload), now() + 6 * 3600_000, now()).catch(() => {});
-  return respond(request, env, payload);
+  return respond(request, env, { ...payload, recommendations: applyDecisions(scored, decisionsMap) });
 }
 
 // ---------- on-demand setlist playlists (setlist.fm → matches → your Spotify) ----------
@@ -855,6 +870,132 @@ async function handleCreateSetlistPlaylist(request, env, user, concertId) {
     searched: toSearch.length, bandsFound, reused: false,
     ...(songsAll.length > toSearch.length ? { note: `Matched the first ${toSearch.length} of ${songsAll.length} songs.` } : {}),
   });
+}
+
+// ---------- decisions (interested / going / hidden) + upcoming-show browser ----------
+const identityKeyOf = c => c.externalId ? `${c.source || "ticketmaster"}:${c.externalId}` : dedupeKey(c);
+async function loadDecisions(db, userId) {
+  const rows = await all(db, q.decGetAll, userId);
+  const m = new Map();
+  for (const r of rows) {
+    let snapshot = {};
+    try { snapshot = JSON.parse(r.snapshot || "{}"); } catch (e) { snapshot = {}; }
+    m.set(r.identity_key, { decision: r.decision, snapshot, updatedAt: r.updated_at });
+  }
+  return m;
+}
+function applyDecisions(list, decisionsMap) {
+  return (list || [])
+    .filter(c => decisionsMap.get(identityKeyOf(c))?.decision !== "hidden")
+    .map(c => ({ ...c, decision: decisionsMap.get(identityKeyOf(c))?.decision || null }));
+}
+function makeSavedChecker(mine) {
+  const tmIds = new Set(mine.filter(c => c.source === "ticketmaster" && c.externalId).map(c => c.externalId));
+  const keys = new Set(mine.map(dedupeKey));
+  return cand => tmIds.has(cand.externalId) || keys.has(dedupeKey(cand))
+    || mine.some(c => c.date === cand.date && cand.venue && normKey(c.venue) === normKey(cand.venue)
+      && (cand.bands || []).some(b => (c.bands || []).some(x => normKey(b) && normKey(b) === normKey(x))));
+}
+function mapDiscoverEvent(ev) {
+  const base = mapTicketmasterEvent(ev);
+  if (!base) return null;
+  const cl = (ev.classifications || [])[0] || {};
+  const price = (ev.priceRanges || [])[0];
+  return {
+    ...base,
+    genre: cl.genre?.name || "", segment: cl.segment?.name || "",
+    priceMin: typeof price?.min === "number" ? price.min : null,
+    priceMax: typeof price?.max === "number" ? price.max : null,
+    currency: price?.currency || "", ticketStatus: ev.dates?.status?.code || "",
+  };
+}
+async function handleDiscover(request, env, user, url) {
+  if (!env.TICKETMASTER_API_KEY) return err(request, env, 503, "Browse isn’t configured on the server yet (TICKETMASTER_API_KEY missing).");
+  if (!(await checkRate(env.DB, `discover:${user.id}`, 30, 60_000))) return err(request, env, 429, "Browsing is rate-limited — wait a moment.");
+  const taste = await computeTaste(env.DB, user.id);
+  const city = (url.searchParams.get("city") || taste.cities[0] || "").trim();
+  const qText = (url.searchParams.get("q") || "").trim();
+  const genre = (url.searchParams.get("genre") || "").trim();
+  const segment = (url.searchParams.get("segment") || "Music").trim();
+  const maxPriceRaw = parseFloat(url.searchParams.get("maxPrice") || "");
+  const maxPrice = Number.isFinite(maxPriceRaw) && maxPriceRaw > 0 ? maxPriceRaw : null;
+  const weekendOnly = url.searchParams.get("weekend") === "1";
+  const sort = url.searchParams.get("sort") || "date";
+  const from = url.searchParams.get("from") || todayKey();
+  const to = url.searchParams.get("to") || new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10);
+  const cacheKey = "discover:" + await sha256hex(JSON.stringify({ city: city.toLowerCase(), q: qText.toLowerCase(), segment, maxPrice, weekendOnly, from, to }));
+  let pool = null;
+  if (url.searchParams.get("refresh") !== "1") {
+    const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
+    if (hit?.payload) { try { pool = JSON.parse(hit.payload).events || []; } catch (e) { pool = null; } }
+  }
+  if (!pool) {
+    const p = new URLSearchParams({
+      apikey: env.TICKETMASTER_API_KEY, size: "100", page: "0", sort: "date,asc",
+      startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
+    });
+    if (city) p.set("city", city);
+    if (qText) p.set("keyword", qText);
+    if (segment && segment !== "all") p.set("classificationName", segment);
+    const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+    if (!upstream?.ok) return err(request, env, 502, `Ticketmaster browse failed (${upstream ? `HTTP ${upstream.status}` : "network error"}).`);
+    const j = await upstream.json().catch(() => ({}));
+    pool = (j._embedded?.events || []).map(mapDiscoverEvent).filter(Boolean).filter(c => {
+      if (c.status === "cancelled") return false;
+      if (segment && segment !== "all" && c.segment && normKey(c.segment) !== normKey(segment)) return false;
+      if (qText && ![c.title, c.venue, c.place, ...(c.bands || [])].join(" ").toLowerCase().includes(qText.toLowerCase())) return false;
+      if (maxPrice != null && c.priceMin != null && c.priceMin > maxPrice) return false;
+      if (weekendOnly) { const dow = new Date(`${c.date}T12:00:00Z`).getUTCDay(); if (dow !== 0 && dow !== 6) return false; }
+      return true;
+    });
+    await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify({ events: pool }), now() + 3600_000, now()).catch(() => {});
+  }
+  const gCounts = new Map();
+  for (const c of pool) if (c.genre) gCounts.set(c.genre, (gCounts.get(c.genre) || 0) + 1);
+  const genres = [...gCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12).map(([name, count]) => ({ name, count }));
+  let filtered = pool;
+  if (genre) {
+    const gk = normKey(genre);
+    filtered = pool.filter(c => { const ck = normKey(c.genre); return ck && (ck === gk || ck.includes(gk) || gk.includes(ck)); });
+  }
+  const isSaved = makeSavedChecker(taste.concerts);
+  const decisionsMap = await loadDecisions(env.DB, user.id);
+  const results = applyDecisions(filtered.filter(c => !isSaved(c)), decisionsMap);
+  const byDate = (a, b) => a.date.localeCompare(b.date);
+  const firstName = c => (c.bands?.[0] || c.title || "").toLowerCase();
+  switch (sort) {
+    case "name": results.sort((a, b) => firstName(a).localeCompare(firstName(b)) || byDate(a, b)); break;
+    case "venue": results.sort((a, b) => (a.venue || "").localeCompare(b.venue || "") || byDate(a, b)); break;
+    case "city": results.sort((a, b) => (a.city || "").localeCompare(b.city || "") || byDate(a, b)); break;
+    case "genre": results.sort((a, b) => (a.genre || "").localeCompare(b.genre || "") || byDate(a, b)); break;
+    case "price-low": results.sort((a, b) => (a.priceMin ?? Infinity) - (b.priceMin ?? Infinity) || byDate(a, b)); break;
+    case "price-high": results.sort((a, b) => (b.priceMin ?? -1) - (a.priceMin ?? -1) || byDate(a, b)); break;
+    default: results.sort(byDate);
+  }
+  const total = results.length;
+  const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
+  const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+  return respond(request, env, { shows: results.slice(offset, offset + limit), total, genres, city: city || null, configured: { ticketmaster: true } });
+}
+async function handleListDecisions(request, env, user) {
+  const m = await loadDecisions(env.DB, user.id);
+  const decisions = [...m.entries()].map(([identityKey, v]) => ({ identityKey, decision: v.decision, snapshot: v.snapshot, updatedAt: v.updatedAt }));
+  return respond(request, env, { decisions });
+}
+async function handlePutDecision(request, env, user) {
+  const body = await readJson(request);
+  const cand = normalizeCandidate(body?.candidate || body);
+  if (!cand) return err(request, env, 400, "A decision needs a valid show (date + artist/title).");
+  const identity = identityKeyOf(cand);
+  const decision = body?.decision;
+  if (decision === null || decision === "none") {
+    await run(env.DB, q.decDel, user.id, identity);
+    return respond(request, env, { ok: true, identityKey: identity, decision: null });
+  }
+  if (!["interested", "going", "hidden"].includes(decision)) return err(request, env, 400, "Decision must be interested, going, or hidden.");
+  const t = now();
+  await run(env.DB, q.decPut, user.id, identity, decision, JSON.stringify(cand), t, t);
+  return respond(request, env, { ok: true, identityKey: identity, decision, snapshot: cand });
 }
 
 // ---------- route handlers ----------
@@ -1235,6 +1376,9 @@ export default {
         return respond(request, env, { user: publicUser(await first(env.DB, q.userById, user.id)) });
       }
       if (path === "/api/recommendations" && method === "GET") return handleRecommendations(request, env, user, url);
+      if (path === "/api/discover" && method === "GET") return handleDiscover(request, env, user, url);
+      if (path === "/api/decisions" && method === "GET") return handleListDecisions(request, env, user);
+      if (path === "/api/decisions" && method === "PUT") return handlePutDecision(request, env, user);
       if (path === "/api/spotify/status" && method === "GET") {
         const row = await first(env.DB, q.spotGet, user.id);
         let artists = [];
