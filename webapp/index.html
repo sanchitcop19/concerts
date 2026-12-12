@@ -235,6 +235,18 @@
     </div>
 
     <div class="card">
+      <h2 style="margin-top:0">Notifications</h2>
+      <p class="sub" id="npHint">Email reminders for Going shows and new-show alerts for artists you follow — Bandsintown-style, and every bit is optional.</p>
+      <label class="row"><input id="npReminders" type="checkbox" style="width:auto"> Remind me before Going shows</label>
+      <label class="fld" style="max-width:230px;margin-top:10px">Days before (0 = same day)<input id="npLead" type="number" min="0" max="7"></label>
+      <label class="row" style="margin-top:10px"><input id="npNewShows" type="checkbox" style="width:auto"> Email me about new shows by followed artists near my cities</label>
+      <label class="fld" style="margin-top:10px">Artists to track (comma separated)<input id="npArtists" placeholder="e.g. Glass Harbor, Nightjar"></label>
+      <label class="fld" style="margin-top:10px">Cities to watch (blank = your usual cities)<input id="npCities" placeholder="Seattle, Portland"></label>
+      <p class="msg" id="npMsg"></p>
+      <button id="npSave" class="primary" type="button">Save notification settings</button>
+    </div>
+
+    <div class="card">
       <h2 style="margin-top:0">Profile</h2>
       <div class="grid">
         <label class="fld">Display name<input id="pName"></label>
@@ -354,6 +366,7 @@ async function enterApp() {
   loadRecommendations(false);
   loadDiscover(true);
   loadPicks();
+  loadNotificationPrefs();
 }
 function updateFeedUi(feedPath) { $("feedUrl").textContent = feedPath ? `${API()}${feedPath}` : "—"; }
 async function loadConcerts() {
@@ -736,9 +749,10 @@ async function loadDiscover(reset) {
   DC.offset = DC.shows.length;
   populateGenres(r.data.genres);
   $("dcList").innerHTML = DC.shows.map((c, i) =>
-    `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}</div>`).join("")
+    `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}${(c.bands?.[0] || c.title) ? `<button type="button" data-track="${esc((c.bands || [])[0] || c.title)}">+ Track</button>` : ""}</div>`).join("")
     || `<p class="sub">No upcoming shows match those filters${city ? ` near ${esc(city)}` : ""} — try a wider date range or another city.</p>`;
   $("dcList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(DC.shows[+b.dataset.dc], b));
+  $("dcList").querySelectorAll("[data-track]").forEach(b => b.onclick = () => trackArtist(b.dataset.track));
   $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${near ? " near you" : r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}`;
   $("dcMore").classList.toggle("hidden", DC.shows.length >= DC.total);
 }
@@ -782,6 +796,51 @@ async function loadPicks() {
     loadDiscover(true);
     loadRecommendations(false);
   });
+}
+
+// ---------- notification settings (configurable; Bandsintown-style alerts) ----------
+async function loadNotificationPrefs() {
+  const r = await api("/api/notifications/prefs");
+  if (!r.ok) return;
+  const p = r.data;
+  $("npReminders").checked = !!p.goingReminders;
+  $("npLead").value = p.reminderLeadDays;
+  $("npNewShows").checked = !!p.newShowAlerts;
+  $("npArtists").value = (p.trackedArtists || []).join(", ");
+  $("npCities").value = (p.alertCities || []).join(", ");
+  if (!p.mailConfigured) $("npHint").textContent += " (Email sending activates once the owner configures mail on the server — settings still save.)";
+}
+$("npSave").onclick = async () => {
+  const r = await api("/api/notifications/prefs", {
+    method: "PUT",
+    body: {
+      goingReminders: $("npReminders").checked, reminderLeadDays: +$("npLead").value || 0,
+      newShowAlerts: $("npNewShows").checked, trackedArtists: $("npArtists").value, alertCities: $("npCities").value,
+    },
+  });
+  $("npMsg").textContent = r.ok ? "Saved." : (r.data.error || "Couldn’t save.");
+  $("npMsg").className = r.ok ? "msg ok" : "msg";
+  if (r.ok) { $("npArtists").value = (r.data.trackedArtists || []).join(", "); $("npCities").value = (r.data.alertCities || []).join(", "); }
+};
+async function trackArtist(name) {
+  const r = await api("/api/notifications/prefs");
+  if (!r.ok) return;
+  const cur = r.data;
+  const norm = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if ((cur.trackedArtists || []).some(a => norm(a) === norm(name))) { $("dcMsg").textContent = `Already tracking ${name}.`; return; }
+  const tracked = [...(cur.trackedArtists || []), name];
+  const put = await api("/api/notifications/prefs", {
+    method: "PUT",
+    body: { goingReminders: cur.goingReminders, reminderLeadDays: cur.reminderLeadDays, newShowAlerts: true, trackedArtists: tracked, alertCities: cur.alertCities || [] },
+  });
+  if (put.ok) {
+    $("dcMsg").textContent = `Tracking ${name} — new nearby shows will land by email.`;
+    $("dcMsg").className = "msg ok";
+    $("npArtists").value = tracked.join(", ");
+    $("npNewShows").checked = true;
+  } else {
+    $("dcMsg").textContent = put.data.error || "Couldn’t track that artist.";
+  }
 }
 
 // ---------- connected calendar (paste a secret iCal link; syncs hourly + on demand) ----------

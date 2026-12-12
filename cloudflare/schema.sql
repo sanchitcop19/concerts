@@ -33,6 +33,28 @@ CREATE TABLE IF NOT EXISTS password_resets (
   created_at INTEGER NOT NULL
 );
 
+-- Per-user notification preferences (defaults applied in code when no row exists).
+CREATE TABLE IF NOT EXISTS notification_prefs (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  going_reminders INTEGER NOT NULL DEFAULT 1,
+  reminder_lead_days INTEGER NOT NULL DEFAULT 1,
+  new_show_alerts INTEGER NOT NULL DEFAULT 1,
+  tracked_artists TEXT NOT NULL DEFAULT '[]',
+  alert_cities TEXT NOT NULL DEFAULT '[]',
+  last_checked_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- New-show alert dedupe (one email mention per user+event, ever).
+CREATE TABLE IF NOT EXISTS notifications_sent (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  dedupe_key TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, dedupe_key)
+);
+
 -- Day-before reminder dedupe (one email per user+show+date).
 CREATE TABLE IF NOT EXISTS reminders_sent (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

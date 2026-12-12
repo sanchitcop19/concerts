@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = []; this.reminders = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = []; this.reminders = []; this.prefs = []; this.notifSent = [];
   }
   prepare(sql) {
     const db = this;
@@ -38,6 +38,10 @@ class FakeDB {
     if (s.includes("from show_decisions where decision")) return [...new Map(this.decisions.filter(r => r.decision === "going").map(r => [r.user_id, { user_id: r.user_id }])).values()];
     if (s.includes("from show_decisions")) return this.decisions.filter(r => r.user_id === a[0]);
     if (s.includes("from reminders_sent")) return this.reminders.filter(r => r.user_id === a[0] && r.identity_key === a[1] && r.show_date === a[2]);
+    if (s.includes("from notification_prefs where user_id")) return this.prefs.filter(r => r.user_id === a[0]);
+    if (s.includes("from notification_prefs")) return this.prefs.map(r => ({ ...r }));
+    if (s.includes("from notifications_sent")) return this.notifSent.filter(r => r.user_id === a[0] && r.dedupe_key === a[1]);
+    if (s.includes("from users order by")) return this.users.map(u => ({ id: u.id, email: u.email }));
     if (s.includes("from setlist_playlists")) return this.setlists.filter(r => r.user_id === a[0] && r.concert_id === a[1]);
     if (s.includes("from spotify_tokens")) return this.spotify.filter(r => r.user_id === a[0]);
     if (s.includes("from recommendations_cache")) return this.recCache.filter(r => r.user_id === a[0] && r.cache_key === a[1] && r.expires_at > a[2]);
@@ -99,6 +103,17 @@ class FakeDB {
       if (i >= 0) this.decisions[i] = { ...this.decisions[i], ...row, created_at: this.decisions[i].created_at }; else this.decisions.push(row);
     } else if (s.startsWith("delete from show_decisions")) {
       this.decisions = this.decisions.filter(r => !(r.user_id === a[0] && r.identity_key === a[1]));
+    } else if (s.startsWith("insert into notification_prefs") && a.length === 4) {
+      const row = this.prefs.find(r => r.user_id === a[0]);
+      if (row) { row.last_checked_at = a[1]; row.updated_at = a[3]; }
+      else this.prefs.push({ user_id: a[0], going_reminders: 1, reminder_lead_days: 1, new_show_alerts: 1, tracked_artists: "[]", alert_cities: "[]", last_checked_at: a[1], created_at: a[2], updated_at: a[3] });
+    } else if (s.startsWith("insert into notification_prefs")) {
+      const keys = ["user_id", "going_reminders", "reminder_lead_days", "new_show_alerts", "tracked_artists", "alert_cities", "last_checked_at", "created_at", "updated_at"];
+      const row = Object.fromEntries(keys.map((k, i) => [k, a[i]]));
+      const i = this.prefs.findIndex(r => r.user_id === a[0]);
+      if (i >= 0) this.prefs[i] = { ...this.prefs[i], ...row, created_at: this.prefs[i].created_at }; else this.prefs.push(row);
+    } else if (s.startsWith("insert into notifications_sent")) {
+      this.notifSent.push({ user_id: a[0], dedupe_key: a[1], kind: a[2], sent_at: a[3] });
     } else if (s.startsWith("insert into reminders_sent")) {
       this.reminders.push({ user_id: a[0], identity_key: a[1], show_date: a[2], sent_at: a[3] });
     } else if (s.startsWith("insert into setlist_playlists")) {
@@ -772,6 +787,78 @@ test("day-before reminders for going shows are deduped", async () => {
     assert.match(sent[0].text, /Doors 19:00/);
     await runCron();
     assert.equal(sent.length, 1); // deduped by reminders_sent
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("notification prefs and new-show digest alerts", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", RESEND_API_KEY: "re_x", MAIL_FROM: "Stubs <noreply@example.com>" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  await call("/api/concerts", { method: "POST", cookie, body: { date: "2024-01-10", bands: ["Glass Harbor"], venue: "Hall A", city: "Seattle" } });
+  await call("/api/concerts", { method: "POST", cookie, body: { date: futureKey(11), bands: ["Glass Harbor"], venue: "Neptune Theatre", city: "Seattle", source: "ticketmaster", externalId: "tm-saved" } });
+  await call("/api/decisions", { method: "PUT", cookie, body: { candidate: { date: futureKey(1), bands: ["Tomorrow Band"], venue: "Big Hall", city: "Seattle", source: "ticketmaster", externalId: "tm-tom" }, decision: "going" } });
+
+  res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { trackedArtists: [" Tracked Band ", "tracked band"], reminderLeadDays: 99 } });
+  assert.equal(res.status, 400); // lead days validated
+  res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { trackedArtists: [" Tracked Band ", "tracked band"] } });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).trackedArtists, ["Tracked Band"]); // trimmed + deduped
+
+  const tmEv = (id, name, date) => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    _embedded: {
+      venues: [{ name: "Neptune Theatre", city: { name: "Seattle" }, state: { name: "Washington" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes("api.resend.com")) { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200 }; }
+    if (u.includes("app.ticketmaster.com")) {
+      const kw = new URL(u).searchParams.get("keyword");
+      const events = kw === "Tracked Band" ? [tmEv("tm-new1", "Tracked Band", futureKey(10))]
+        : kw === "Glass Harbor" ? [tmEv("tm-new2", "Glass Harbor", futureKey(12)), tmEv("tm-saved", "Glass Harbor", futureKey(11))]
+        : [];
+      return { ok: true, status: 200, json: async () => ({ _embedded: { events } }) };
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  const runCron = async () => {
+    const c = { promises: [], waitUntil(p) { this.promises.push(p); } };
+    await worker.scheduled({}, env, c);
+    await Promise.all(c.promises);
+  };
+  try {
+    await runCron();
+    const reminder = sent.find(m => m.subject.includes("Tomorrow Band"));
+    const digest = sent.find(m => m.subject.startsWith("New shows"));
+    assert.ok(reminder, "going reminder sent");
+    assert.ok(digest, "new-show digest sent");
+    assert.match(digest.text, /Tracked Band/);
+    assert.match(digest.text, /Glass Harbor/);
+    assert.equal(sent.length, 2);
+
+    await runCron(); // same day: digest gated by last-checked, reminder deduped
+    assert.equal(sent.length, 2);
+
+    // opt out of new-show alerts (reset the daily gate by hand), then no digest
+    res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { newShowAlerts: false, trackedArtists: ["Tracked Band"] } });
+    assert.equal(res.status, 200);
+    env.DB.prefs[0].last_checked_at = 0;
+    await runCron();
+    assert.equal(sent.length, 2);
+
+    // opt out of going reminders too
+    res = await call("/api/notifications/prefs", { method: "PUT", cookie, body: { goingReminders: false, newShowAlerts: false } });
+    assert.equal(res.status, 200);
+    env.DB.reminders.length = 0; // prove the toggle, not just dedupe, blocks it
+    await runCron();
+    assert.equal(sent.length, 2);
   } finally { globalThis.fetch = realFetch; }
 });
 
