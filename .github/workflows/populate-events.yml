@@ -1,0 +1,45 @@
+# Weekly free-source population of the Cloudflare `external_events` table.
+#
+# Sources (all free, no paid APIs): the deployed API's Discover pool
+# (Ticketmaster/SeatGeek/PredictHQ/Songkick when keyed), Fever city pages,
+# Eventbrite city JSON-LD. AXS/Bandsintown web are attempted and skipped
+# when bot-walled. See cloudflare/scripts/populate-sources.mjs.
+#
+# Required secrets (Settings -> Secrets and variables -> Actions):
+#   CLOUDFLARE_API_TOKEN   (account token with D1 edit + Workers scripts read)
+#   CLOUDFLARE_ACCOUNT_ID
+#   STUBS_EMAIL / STUBS_PASSWORD  (seed account on the deployed API)
+#
+# Note: scheduled runs only fire from the default branch — merge
+# feat/cloudflare-multiuser to master (and drop the ref: pin below), or run
+# this workflow manually from the branch via workflow_dispatch.
+name: Populate event database
+
+on:
+  schedule:
+    - cron: "17 7 * * 1" # Mondays 07:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  populate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/cloudflare-multiuser
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g wrangler@4
+      - name: Populate external_events from free sources
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STUBS_EMAIL: ${{ secrets.STUBS_EMAIL }}
+          STUBS_PASSWORD: ${{ secrets.STUBS_PASSWORD }}
+          STUBS_API_BASE: https://stubs-api.sanchitcop19.workers.dev
+        run: node cloudflare/scripts/populate-sources.mjs --metros=40 --max-rows=20000
