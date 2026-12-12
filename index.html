@@ -503,7 +503,7 @@ mark{background:color-mix(in srgb,var(--accent) 22%,transparent);color:inherit;b
       <!-- 3. One-time GitHub connection (saves go to data/added.json in the repo) -->
       <form class="form" id="stepConnect" hidden novalidate>
         <button class="back-link" type="button" data-back-form><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>Back</button>
-        <p class="lead">Your shows are kept in your GitHub repo, so saving one needs a GitHub token that can write to it. You only do this once on each device; the token stays on this device.</p>
+        <p class="lead">Your shows are kept in your GitHub repo, so saving one needs a GitHub token that can write to it. You only do this once on each device; the token stays on this device and expires after 90 days — when it expires, the app will ask you to make a new one.</p>
         <ol class="steps">
           <li><a id="tokLink" target="_blank" rel="noopener">Create a token on GitHub ↗</a></li>
           <li>Under <b>Repository access</b>, choose <b>Only select repositories</b> and pick <b id="tokRepo">concerts</b>.</li>
@@ -1097,6 +1097,7 @@ async function commitAdded(change,message){
     if(put.ok) return data;
     if(put.status===409||(put.status===422&&sha)) continue; // changed meanwhile: re-read and retry
     if(put.status===401) throw new NeedToken("GitHub didn't accept that token. It may have expired. Make a new one.");
+    if(put.status===403&&put.headers.get("x-ratelimit-remaining")==="0") throw new Error("GitHub is rate-limiting saves right now. Try again in a minute.");
     if(put.status===403||put.status===404) throw new NeedToken(`That token can't write to ${REPO.repo}. Give it access to the ${REPO.repo} repository with Contents set to “Read and write”.`);
     throw new Error(`GitHub answered ${put.status}. Try again in a minute.`);
   }
@@ -1293,7 +1294,7 @@ let afterConnect=null;
 function showConnect(msg,then){
   afterConnect=then; A_AFTER=$("stepForm").hidden?then:null;
   $("tokRepo").textContent=REPO.repo;
-  $("tokLink").href=`https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({name:`Stubs (${new Date().toLocaleDateString()})`,description:"Lets the Stubs concert app add shows to data/added.json",target_name:REPO.owner,expires_in:"none",contents:"write"})}`;
+  $("tokLink").href=`https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({name:`Stubs (${new Date().toLocaleDateString()})`,description:"Lets the Stubs concert app add shows to data/added.json",target_name:REPO.owner,expires_in:"90",contents:"write"})}`;
   $("tok").value="";
   $("tokErr").textContent=msg||""; $("tokErr").hidden=!msg;
   $("tokSave").textContent=A_AFTER?"Save and remove show":"Save and add show";
@@ -1302,7 +1303,7 @@ function showConnect(msg,then){
 $("stepConnect").addEventListener("submit",e=>{
   e.preventDefault();
   const v=$("tok").value.trim();
-  if(!/^(github_pat_|ghp_|gho_)\w{20,}$/.test(v)){$("tokErr").textContent="That doesn't look like a GitHub token. It starts with github_pat_.";$("tokErr").hidden=false;return}
+  if(!/^github_pat_\w{20,}$/.test(v)){$("tokErr").textContent="That doesn't look like a GitHub token. It starts with github_pat_.";$("tokErr").hidden=false;return}
   store.set("ghToken",v);
   const then=afterConnect; afterConnect=null;
   if(A_AFTER){A_AFTER=null;closeAdd()} else step("stepForm");
