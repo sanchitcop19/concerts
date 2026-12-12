@@ -1158,7 +1158,7 @@ async function touchPrefs(env, userId) {
 }
 async function handleGetPrefs(request, env, user) {
   const prefs = await getPrefs(env.DB, user.id);
-  return respond(request, env, { ...prefs, mailConfigured: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
+  return respond(request, env, { ...prefs, mailConfigured: mailConfigured(env) });
 }
 async function handlePutPrefs(request, env, user) {
   const body = await readJson(request);
@@ -1183,10 +1183,10 @@ async function handlePutPrefs(request, env, user) {
   await run(env.DB, q.prefPut, user.id, prefs.goingReminders ? 1 : 0, lead, prefs.newShowAlerts ? 1 : 0,
     JSON.stringify(prefs.trackedArtists), JSON.stringify(prefs.trackedVenues), prefs.digestCadence, prefs.onsaleAlerts ? 1 : 0,
     JSON.stringify(prefs.alertCities), current.lastCheckedAt || null, existing?.created_at || t, t);
-  return respond(request, env, { ...prefs, lastCheckedAt: current.lastCheckedAt || 0, lastOnsaleCheckedAt: current.lastOnsaleCheckedAt || 0, mailConfigured: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
+  return respond(request, env, { ...prefs, lastCheckedAt: current.lastCheckedAt || 0, lastOnsaleCheckedAt: current.lastOnsaleCheckedAt || 0, mailConfigured: mailConfigured(env) });
 }
 async function sendNewShowAlerts(env) {
-  if (!env.TICKETMASTER_API_KEY || !env.RESEND_API_KEY || !env.MAIL_FROM) return;
+  if (!env.TICKETMASTER_API_KEY || !mailConfigured(env)) return;
   const users = await all(env.DB, q.allUsers);
   for (const user of users) {
     const prefs = await getPrefs(env.DB, user.id);
@@ -1269,7 +1269,7 @@ async function touchOnsale(env, userId) {
   await run(env.DB, q.prefTouchOnsale, userId, t, t, t).catch(() => {});
 }
 async function sendOnsaleAlerts(env) {
-  if (!env.TICKETMASTER_API_KEY || !env.RESEND_API_KEY || !env.MAIL_FROM) return;
+  if (!env.TICKETMASTER_API_KEY || !mailConfigured(env)) return;
   const users = await all(env.DB, q.allUsers);
   for (const user of users) {
     const prefs = await getPrefs(env.DB, user.id);
@@ -1381,7 +1381,17 @@ async function handlePutDecision(request, env, user) {
 // ---------- route handlers ----------
 const generateEmailCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
 const emailCodeHash = (email, code) => sha256hex(`${email}:${code}`);
+const mailConfigured = env => !!(env.SEB?.send || (env.RESEND_API_KEY && env.MAIL_FROM));
 async function sendEmail(env, { to, subject, text }) {
+  // Prefer Cloudflare Email Service when its binding is present (requires a
+  // custom domain on Cloudflare DNS); fall back to Resend over HTTPS.
+  if (env.SEB?.send && env.MAIL_FROM) {
+    try {
+      const m = String(env.MAIL_FROM).match(/^\s*(.*?)\s*<([^>]+)>\s*$/);
+      const from = m ? { name: m[1] || undefined, email: m[2].trim() } : { email: String(env.MAIL_FROM).trim() };
+      if (from.email) { await env.SEB.send({ to, from, subject, text }); return true; }
+    } catch (e) { /* fall through to Resend */ }
+  }
   if (!env.RESEND_API_KEY || !env.MAIL_FROM) return false;
   try {
     const r = await fetch("https://api.resend.com/emails", {
@@ -1406,7 +1416,7 @@ async function createPasswordUser(env, { email, password, displayName = "" }) {
 const authProviders = env => ({
   password: true,
   google: !!env.GOOGLE_CLIENT_ID,
-  emailCode: !!(env.RESEND_API_KEY && env.MAIL_FROM),
+  emailCode: mailConfigured(env),
   calendar: !!env.FEED_ENCRYPTION_KEY,
   spotify: !!env.SPOTIFY_CLIENT_ID,
 });
@@ -1561,7 +1571,7 @@ async function handleEmailCodeRequest(request, env) {
   const body = await readJson(request);
   const email = String(body?.email || "").trim().toLowerCase();
   if (!isValidEmail(email)) return err(request, env, 400, "Enter a valid email address first.");
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return err(request, env, 503, "Email sign-in isn’t set up on the server yet (no mail provider configured).");
+  if (!mailConfigured(env)) return err(request, env, 503, "Email sign-in isn’t set up on the server yet (no mail provider configured).");
   if (!(await checkRate(env.DB, `emailcode:${email}`, 3, 3600_000))) return err(request, env, 429, "Too many codes requested — wait a bit and try again.");
   const code = generateEmailCode();
   await run(env.DB, q.emailCodePut, email, await emailCodeHash(email, code), now() + 600_000, 0, now());
@@ -1876,7 +1886,7 @@ export default {
           }
         }
       }
-      if (env.RESEND_API_KEY && env.MAIL_FROM) {
+      if (mailConfigured(env)) {
         await sendGoingReminders(env).catch(e => console.error("reminders failed", e));
         await sendNewShowAlerts(env).catch(e => console.error("new-show alerts failed", e));
         await sendOnsaleAlerts(env).catch(e => console.error("onsale alerts failed", e));

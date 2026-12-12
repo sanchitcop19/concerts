@@ -1003,6 +1003,30 @@ test("venue follows, onsale alerts, cadence prefs, interested in calendar feed",
   assert.ok(!ics.includes("Interested: Going Band"));
 });
 
+test("cloudflare email binding is preferred over resend", async () => {
+  const ctx = { waitUntil() {} };
+  const sent = [];
+  const env = {
+    DB: new FakeDB(), MAIL_FROM: "Stubs <noreply@example.com>",
+    SEB: { send: async msg => { sent.push(msg); } },
+  };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/providers");
+  assert.equal((await res.json()).emailCode, true); // CF binding alone counts as configured
+
+  res = await call("/api/auth/email-code/request", { method: "POST", body: { email: "cf@example.com" } });
+  assert.equal(res.status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "cf@example.com");
+  assert.equal(sent[0].from.email, "noreply@example.com");
+  assert.equal(sent[0].from.name, "Stubs");
+  const code = sent[0].text.match(/\b(\d{6})\b/)[1];
+
+  res = await call("/api/auth/email-code/verify", { method: "POST", body: { email: "cf@example.com", code } });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).user.email, "cf@example.com");
+});
+
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {
   const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "test-tm-key" };
   const ctx = { waitUntil() {} };
