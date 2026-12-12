@@ -39,6 +39,9 @@ enabled = true
 # Secrets are set with `wrangler secret put NAME` (never commit them):
 #   TICKETMASTER_API_KEY, SONGKICK_API_KEY, SETLISTFM_API_KEY  (search proxy)
 #   SEATGEEK_CLIENT_ID                                         (second event inventory, merged into Discover)
+#   PREDICTHQ_API_KEY                                          (third inventory, merged into Discover)
+#   VENUE_FEEDS_JSON (variable, not secret unless URLs are private):
+#     [{"url":"https://venue.example.com/calendar.ics","venue":"Neptune Theatre","city":"Seattle"}]
 #   RESEND_API_KEY, MAIL_FROM                                  (sign-in codes + reset email, optional)
 #   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET                     (one-click Google sign-in, optional)
 #   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET                   (connect Spotify for recommendations, optional)

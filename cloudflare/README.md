@@ -28,13 +28,15 @@ cd cloudflare              # this folder
    ```
 
 2. **Add the API keys (server-side secrets, never in the app)**
-   Get free keys: [Ticketmaster](https://developer.ticketmaster.com/), [SeatGeek](https://seatgeek.github.io/) (create a SeatGeek account, request a `client_id` on the developers page — instant, no redirect URI needed), [Songkick](https://www.songkick.com/developer) (by application — optional; SeatGeek covers most of the same indie inventory), [setlist.fm](https://www.setlist.fm/settings/api). Then:
+   Get free keys: [Ticketmaster](https://developer.ticketmaster.com/), [SeatGeek](https://seatgeek.github.io/) (create a SeatGeek account, request a `client_id` on the developers page — instant, no redirect URI needed), [PredictHQ](https://www.predicthq.com) (free account → API Tools → API Tokens → Create Token; note free-tier location/date subscription limits), [Songkick](https://www.songkick.com/developer) (by application — optional; SeatGeek covers most of the same indie inventory), [setlist.fm](https://www.setlist.fm/settings/api). Then:
    ```sh
    wrangler secret put TICKETMASTER_API_KEY
    wrangler secret put SEATGEEK_CLIENT_ID    # second inventory source (merged into Discover)
+   wrangler secret put PREDICTHQ_API_KEY     # third inventory source (merged into Discover)
    wrangler secret put SONGKICK_API_KEY      # optional, only if approved
    wrangler secret put SETLISTFM_API_KEY
    ```
+   Optional extra inventory: any public venue/promoter iCal feed can be merged into Discover by setting the `VENUE_FEEDS_JSON` variable (Worker settings → Variables, or `[vars]` in `wrangler.toml`) to a JSON array like `[{"url":"https://venue.example.com/calendar.ics","venue":"Neptune Theatre","city":"Seattle"}]` — no code change needed; feeds are fetched per Discover call (results cached 1h) and deduped.
    Optional password-reset email (free [Resend](https://resend.com) account, domain verified): `wrangler secret put RESEND_API_KEY` and `wrangler secret put MAIL_FROM`. Without these, reset requests still return success but no email is sent. The same Resend setup powers passwordless email-code sign-in. **Or skip Resend entirely:** once a custom domain is on Cloudflare DNS, enable **Email Service** for it in the dashboard, uncomment the `send_email` binding in `wrangler.toml`, set `MAIL_FROM` (e.g. `Stubs <noreply@yourdomain.com>`), and redeploy — the Worker automatically prefers Cloudflare Email Service when the binding is present.
    Optional calendar linking (users paste a secret iCal link; we store it encrypted): generate a key with `openssl rand -base64 32` and `wrangler secret put FEED_ENCRYPTION_KEY`, pasting the generated value when prompted.
    Optional one-click Google sign-in: in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) create an OAuth 2.0 Web client with authorized redirect URI `https://stubs-api.sanchitcop19.workers.dev/api/auth/google/callback` (your deployed Worker URL + that path), then `wrangler secret put GOOGLE_CLIENT_ID` and `wrangler secret put GOOGLE_CLIENT_SECRET`. `APP_BASE_URL` in `wrangler.toml` is already set to the Pages site for the post-login redirect.
@@ -98,7 +100,7 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET/PUT/DELETE /api/calendar`, `POST /api/calendar/sync` | connected calendar feed (encrypted at rest; hourly cron sync) | yes |
 | `GET /api/feed/:token.ics` | subscribable calendar (token is the secret) | token |
 | `GET /api/public/:slug` | public profile if opted in | — |
-| `GET /api/search/ticketmaster\|songkick\|seatgeek\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |
+| `GET /api/search/ticketmaster\|songkick\|seatgeek\|predicthq\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |
 | `GET /api/spotify/connect`, `/callback`, `/status`; `DELETE /api/spotify` | link Spotify (top artists → recommendations), tokens encrypted | yes |
 | `GET /api/recommendations?refresh=1` | taste profile (concert history + Spotify) + scored upcoming shows near your cities, 6h cached | yes |
 | `POST /api/concerts/:id/setlist-playlist` | build (once, then reuse) a private Spotify playlist from that show’s setlist.fm setlist; needs the user’s Spotify connection + `SETLISTFM_API_KEY` | yes |

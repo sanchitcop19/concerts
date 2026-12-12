@@ -297,7 +297,7 @@ test("google oauth sign-in and provider flags", async () => {
   const ctx = { waitUntil() {} };
   const bare = { DB: new FakeDB() };
   let res = await worker.fetch(req("/api/auth/providers"), bare, ctx);
-  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false, spotify: false, seatgeek: false });
+  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false, spotify: false, seatgeek: false, predicthq: false });
   res = await worker.fetch(req("/api/auth/google/start"), bare, ctx);
   assert.equal(res.status, 503);
 
@@ -868,7 +868,11 @@ test("notification prefs and new-show digest alerts", async () => {
 
 test("discover coverage: pagination, metro radius, all segments, songkick merge", async () => {
   const ctx = { waitUntil() {} };
-  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SONGKICK_API_KEY: "skkey", SEATGEEK_CLIENT_ID: "sgid" };
+  const env = {
+    DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SONGKICK_API_KEY: "skkey", SEATGEEK_CLIENT_ID: "sgid",
+    PREDICTHQ_API_KEY: "phqkey",
+    VENUE_FEEDS_JSON: JSON.stringify([{ url: "https://venue.example.com/feed.ics", venue: "Feed Hall", city: "New York" }]),
+  };
   const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
   let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
   const cookie = res.headers.get("Set-Cookie").split(";")[0];
@@ -901,6 +905,21 @@ test("discover coverage: pagination, metro radius, all segments, songkick merge"
   const realFetch = globalThis.fetch;
   globalThis.fetch = async url => {
     const u = String(url);
+    if (u.includes("venue.example.com/feed.ics")) return { ok: true, status: 200, text: async () => [
+      "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:vf1@venue", `DTSTART;VALUE=DATE:${futureKey(13).replaceAll("-", "")}`,
+      "SUMMARY:Feed Band @ Feed Hall", "LOCATION: Feed Hall, New York, NY", "END:VEVENT", "END:VCALENDAR",
+    ].join("\r\n") };
+    if (u.includes("api.predicthq.com")) {
+      const sp = new URL(u).searchParams;
+      const phEv = (id, band, date, venue) => ({
+        id, title: band, category: "concerts", labels: ["concert", "music"], start: `${date}T20:00:00`,
+        url: `https://predicthq.com/${id}`,
+        entities: [{ name: band, type: "performer" }, { name: venue, type: "venue", address: { locality: "New York", region: "NY" } }],
+      });
+      const evs = sp.get("q") ? [phEv("ph1", "PHQ Band", futureKey(14), "PHQ Hall")]
+        : [phEv("ph1", "PHQ Band", futureKey(14), "PHQ Hall"), phEv("ph2", "Glass Harbor", futureKey(10), "Neptune Theatre")];
+      return { ok: true, status: 200, json: async () => ({ results: evs, count: evs.length }) };
+    }
     if (u.includes("api.seatgeek.com")) {
       const sp = new URL(u).searchParams;
       const geo = sp.get("lat") ? [sgEv(901, "SG Band", futureKey(13), "SG Hall"), sgEv(902, "Glass Harbor", futureKey(10), "Neptune Theatre")] : [sgEv(901, "SG Band", futureKey(13), "SG Hall")];
@@ -929,6 +948,14 @@ test("discover coverage: pagination, metro radius, all segments, songkick merge"
     assert.ok(venues.includes("Secret Club"), "songkick-only venue merged in");
     assert.equal(venues.filter(v => v === "Neptune Theatre").length, 1, "TM/SK/SG duplicate collapsed");
     assert.ok(venues.includes("SG Hall"), "seatgeek-only venue merged in");
+    assert.ok(venues.includes("PHQ Hall"), "predicthq-only venue merged in");
+    assert.ok(venues.includes("Feed Hall"), "venue ICS feed merged in");
+
+    res = await call("/api/search/predicthq?q=PHQ%20Band", { cookie });
+    assert.equal(res.status, 200);
+    const phResults = (await res.json()).results;
+    assert.equal(phResults[0].source, "predicthq");
+    assert.deepEqual(phResults[0].bands, ["PHQ Band"]);
 
     res = await call("/api/search/seatgeek?q=SG%20Band", { cookie });
     assert.equal(res.status, 200);

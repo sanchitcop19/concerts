@@ -194,6 +194,31 @@ function mapSeatgeekDiscover(ev) {
     currency: typeof ev.stats?.lowest_price === "number" ? "USD" : "", ticketStatus: "",
   };
 }
+function mapPredictHQEvent(ev) {
+  const start = String(ev.start || ev.start_time_local || "");
+  const dateKey = start.slice(0, 10);
+  const entities = ev.entities || [];
+  let bands = entities.filter(e => e.type === "performer").map(e => e.name).filter(Boolean);
+  const venueEnt = entities.find(e => e.type === "venue") || {};
+  if (!bands.length && ev.title) bands = [];
+  return normalizeCandidate({
+    source: "predicthq", externalId: String(ev.id || ""), dateKey,
+    startT: hhmm(start.slice(11, 16)), bands,
+    title: bands.length && ev.title === bands.join(" / ") ? "" : (ev.title || ""),
+    venue: venueEnt.name || "", city: venueEnt.address?.locality || venueEnt.city || "",
+    state: venueEnt.address?.region || venueEnt.state || "",
+    country: venueEnt.address?.country || "",
+    url: httpsUrl(ev.url || ""),
+    status: dateKey > todayKey() ? "upcoming" : "past",
+  });
+}
+function mapPredictHQDiscover(ev) {
+  const base = mapPredictHQEvent(ev);
+  if (!base) return null;
+  const segment = ev.category === "sports" ? "Sports" : ev.category === "performing-arts" ? "Arts & Theatre" : "Music";
+  const genre = (ev.labels || []).find(l => !["concert", "music", "concerts"].includes(String(l).toLowerCase())) || "";
+  return { ...base, genre, segment, priceMin: null, priceMax: null, currency: "", ticketStatus: "" };
+}
 const dmyOf = iso => iso ? iso.split("-").reverse().join("-") : "";
 function mapSetlistFmEvent(sl) {
   const [dd, mm, yyyy] = String(sl.eventDate || "").split("-");
@@ -1149,6 +1174,55 @@ async function handleDiscover(request, env, user, url) {
         for (const c of sgMapped) if (!seenFp.has(fp(c))) { mapped.push(c); seenFp.add(fp(c)); }
       } catch (e) { /* SeatGeek is best-effort enrichment; Ticketmaster pool stands */ }
     }
+    // Merge PredictHQ's aggregated inventory (self-serve token; deduped the same way).
+    if (env.PREDICTHQ_API_KEY && latlong) {
+      try {
+        const phqCategory = segment === "Sports" ? "sports" : segment === "Arts & Theatre" ? "performing-arts" : segment === "all" ? "concerts,sports,performing-arts,festivals" : "concerts";
+        const phqEvents = [];
+        for (let offset = 0; offset <= 100; offset += 100) {
+          const p = new URLSearchParams({
+            category: phqCategory, within: `25mi@${latlong}`,
+            "active.gte": from, "active.lte": to, limit: "100", offset: String(offset), sort: "start.asc",
+          });
+          const r = await fetch(`https://api.predicthq.com/v1/events/?${p}`, {
+            headers: { Authorization: `Bearer ${env.PREDICTHQ_API_KEY}`, Accept: "application/json" },
+          }).catch(() => null);
+          if (!r?.ok) break;
+          const j = await r.json().catch(() => ({}));
+          const evs = j.results || [];
+          phqEvents.push(...evs);
+          if (evs.length < 100) break;
+        }
+        const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+        const seenFp = new Set(mapped.map(fp));
+        for (const c of phqEvents.map(mapPredictHQDiscover).filter(Boolean)) {
+          if (c.date < from || c.date > to) continue;
+          if (!seenFp.has(fp(c))) { mapped.push(c); seenFp.add(fp(c)); }
+        }
+      } catch (e) { /* PredictHQ is best-effort enrichment */ }
+    }
+    // Merge public venue/promoter ICS calendars configured via VENUE_FEEDS_JSON
+    // ([{url, venue, city}]) — any venue with an iCal feed can be added with no code change.
+    if (env.VENUE_FEEDS_JSON) {
+      try {
+        const feeds = JSON.parse(env.VENUE_FEEDS_JSON);
+        const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+        const seenFp = new Set(mapped.map(fp));
+        for (const feed of (Array.isArray(feeds) ? feeds : []).slice(0, 5)) {
+          if (!feed?.url) continue;
+          if (city && feed.city && normKey(feed.city) !== normKey(city)) continue;
+          const text = await fetchCalendarText(String(feed.url)).catch(() => null);
+          if (!text) continue;
+          for (const ev of parseIcs(text)) {
+            let cand = icsEventToCandidate(ev);
+            if (!cand) continue;
+            cand = normalizeCandidate({ ...cand, source: "venuefeed", venue: cand.venue || feed.venue || "", city: cand.city || feed.city || "" });
+            if (!cand || cand.date < from || cand.date > to) continue;
+            if (!seenFp.has(fp(cand))) { mapped.push({ ...cand, genre: "", segment: "Music", priceMin: null, priceMax: null, currency: "", ticketStatus: "" }); seenFp.add(fp(cand)); }
+          }
+        }
+      } catch (e) { /* venue feeds are best-effort */ }
+    }
     pool = mapped.filter(c => {
       if (c.status === "cancelled") return false;
       if (segment && segment !== "all" && c.segment && normKey(c.segment) !== normKey(segment)) return false;
@@ -1476,6 +1550,7 @@ const authProviders = env => ({
   calendar: !!env.FEED_ENCRYPTION_KEY,
   spotify: !!env.SPOTIFY_CLIENT_ID,
   seatgeek: !!env.SEATGEEK_CLIENT_ID,
+  predicthq: !!env.PREDICTHQ_API_KEY,
 });
 // ---------- Google one-click sign-in (OAuth2 authorization-code flow) ----------
 const OAUTH_COOKIE = "stubs_oauth_state";
@@ -1735,6 +1810,15 @@ async function handleSearch(request, env, user, url, kind) {
     if (to) p.set("datetime_utc.lte", `${to}T23:59:59Z`);
     apiUrl = `https://api.seatgeek.com/2/events?${p}`;
     mapFn = ev => mapSeatgeekEvent(ev);
+  } else if (kind === "predicthq") {
+    keyName = "PREDICTHQ_API_KEY"; label = "PredictHQ";
+    if (!env.PREDICTHQ_API_KEY) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
+    const p = new URLSearchParams({ category: "concerts", q: qText, limit: String(size), sort: "start.asc" });
+    if (from) p.set("active.gte", from);
+    if (to) p.set("active.lte", to);
+    apiUrl = `https://api.predicthq.com/v1/events/?${p}`;
+    headers = { Authorization: `Bearer ${env.PREDICTHQ_API_KEY}`, Accept: "application/json" };
+    mapFn = ev => mapPredictHQEvent(ev);
   } else {
     keyName = "SETLISTFM_API_KEY"; label = "setlist.fm";
     if (!env.SETLISTFM_API_KEY) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
@@ -1753,6 +1837,7 @@ async function handleSearch(request, env, user, url, kind) {
   const rawList = kind === "ticketmaster" ? (j._embedded?.events || [])
     : kind === "songkick" ? (j.resultsPage?.results?.event || [])
     : kind === "seatgeek" ? (j.events || [])
+    : kind === "predicthq" ? (j.results || [])
     : (j.setlist || []);
   const results = rawList.map(mapFn).filter(c => c && (!c.image || true));
   return respond(request, env, { results, source: kind });
@@ -1872,7 +1957,7 @@ export default {
         return respond(request, env, { feedPath: `/api/feed/${token}.ics` });
       }
 
-      const searchMatch = path.match(/^\/api\/search\/(ticketmaster|songkick|seatgeek|setlistfm)$/);
+      const searchMatch = path.match(/^\/api\/search\/(ticketmaster|songkick|seatgeek|predicthq|setlistfm)$/);
       if (method === "GET" && searchMatch) return handleSearch(request, env, user, url, searchMatch[1]);
 
       if (path === "/api/concerts" && method === "GET") {
@@ -1964,4 +2049,4 @@ export default {
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, mapSeatgeekEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, mapSeatgeekEvent, mapPredictHQEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };
