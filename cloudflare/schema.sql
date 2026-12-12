@@ -42,6 +42,21 @@ CREATE TABLE IF NOT EXISTS email_codes (
   created_at INTEGER NOT NULL
 );
 
+-- One connected calendar feed per user. The feed URL is a credential, so it is
+-- stored AES-GCM encrypted (FEED_ENCRYPTION_KEY), never returned to clients.
+CREATE TABLE IF NOT EXISTS calendar_connections (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  feed_url_encrypted TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_synced_at INTEGER,
+  last_status TEXT NOT NULL DEFAULT '',
+  last_counts TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

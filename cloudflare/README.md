@@ -34,7 +34,9 @@ cd cloudflare              # this folder
    wrangler secret put SONGKICK_API_KEY      # optional but recommended
    wrangler secret put SETLISTFM_API_KEY
    ```
-   Optional password-reset email (free [Resend](https://resend.com) account, domain verified): `wrangler secret put RESEND_API_KEY` and `wrangler secret put MAIL_FROM`. Without these, reset requests still return success but no email is sent.
+   Optional password-reset email (free [Resend](https://resend.com) account, domain verified): `wrangler secret put RESEND_API_KEY` and `wrangler secret put MAIL_FROM`. Without these, reset requests still return success but no email is sent. The same Resend setup powers passwordless email-code sign-in.
+   Optional calendar linking (users paste a secret iCal link; we store it encrypted): generate a key with `openssl rand -base64 32` and `wrangler secret put FEED_ENCRYPTION_KEY`, pasting the generated value when prompted.
+   Optional one-click Google sign-in: in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) create an OAuth 2.0 Web client with authorized redirect URI `https://stubs-api.sanchitcop19.workers.dev/api/auth/google/callback` (your deployed Worker URL + that path), then `wrangler secret put GOOGLE_CLIENT_ID` and `wrangler secret put GOOGLE_CLIENT_SECRET`. `APP_BASE_URL` in `wrangler.toml` is already set to the Pages site for the post-login redirect.
 
 3. **Deploy the API**
    ```sh
@@ -79,6 +81,8 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET /api/auth/me` · `PUT /api/me/profile` · `POST /api/me/feed-token/rotate` | me, public slug, calendar link | yes |
 | `GET/POST /api/concerts`, `POST /api/concerts/import`, `PUT/DELETE /api/concerts/:id` | my concerts (deduped per user) | yes |
 | `GET /api/concerts/export.csv` | download my concerts | yes |
+| `GET /api/auth/google/start`, `/callback` | one-click Google sign-in | — |
+| `GET/PUT/DELETE /api/calendar`, `POST /api/calendar/sync` | connected calendar feed (encrypted at rest; hourly cron sync) | yes |
 | `GET /api/feed/:token.ics` | subscribable calendar (token is the secret) | token |
 | `GET /api/public/:slug` | public profile if opted in | — |
 | `GET /api/search/ticketmaster\|songkick\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |

@@ -69,6 +69,10 @@
         <button id="authGo" class="primary" type="button">Continue</button>
         <button id="forgotBtn" type="button">Forgot password?</button>
       </div>
+      <div style="margin-top:14px">
+        <button id="googleBtn" class="primary" type="button" style="width:100%" disabled>Continue with Google</button>
+        <p class="sub" id="googleHint" style="margin:6px 0 0"></p>
+      </div>
       <div style="border-top:1px solid var(--line);margin-top:18px;padding-top:14px">
         <h2 style="margin:0 0 4px">No password? Email sign-in instead</h2>
         <p class="sub" style="margin:0 0 10px">We’ll email you a 6-digit code — it also works for creating an account.</p>
@@ -159,6 +163,23 @@
     </div>
 
     <div class="card">
+      <h2 style="margin-top:0">Your concerts calendar</h2>
+      <p class="sub">Paste the <b>secret iCal address</b> of a calendar where you keep your shows (Google Calendar → Settings → your calendar → “Secret address in iCal format”; a dedicated “Concerts” calendar works best). New shows appear here automatically — we check hourly, and “Sync now” does it immediately. The link is stored encrypted and never shown again.</p>
+      <div id="calForm">
+        <label class="fld">Secret calendar link<input id="calUrl" type="password" autocomplete="off" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"></label>
+        <div class="row" style="margin-top:10px"><button id="calConnect" class="primary" type="button">Connect calendar</button></div>
+      </div>
+      <div id="calStatusBox" class="hidden">
+        <p id="calStatusText" style="margin:0 0 10px"></p>
+        <div class="row">
+          <button id="calSync" class="primary" type="button">Sync now</button>
+          <button id="calDisconnect" type="button">Disconnect</button>
+        </div>
+      </div>
+      <p class="msg" id="calMsg"></p>
+    </div>
+
+    <div class="card">
       <h2 style="margin-top:0">Profile</h2>
       <div class="grid">
         <label class="fld">Display name<input id="pName"></label>
@@ -231,6 +252,17 @@ $("codeVerify").onclick = async () => {
   await enterApp();
 };
 $("codeInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("codeVerify").click(); } });
+// Google button lights up once the server has a Google OAuth client configured.
+$("googleBtn").onclick = () => { location.href = `${API()}/api/auth/google/start`; };
+(async () => {
+  const r = await api("/api/auth/providers").catch(() => null);
+  const p = r?.data || {};
+  if (p.google) {
+    $("googleBtn").disabled = false;
+  } else {
+    $("googleHint").textContent = "Google sign-in is built in — it activates as soon as the owner adds a Google OAuth client (see cloudflare/README.md).";
+  }
+})();
 $("authForm").addEventListener("submit", e => { e.preventDefault(); $("authGo").click(); });
 $("forgotBtn").onclick = async () => {
   const email = $("aEmail").value.trim();
@@ -262,6 +294,7 @@ async function enterApp() {
   $("apiBase").value = API();
   updateFeedUi(r.data.feedPath);
   await loadConcerts();
+  await loadCalendar();
 }
 function updateFeedUi(feedPath) { $("feedUrl").textContent = feedPath ? `${API()}${feedPath}` : "—"; }
 async function loadConcerts() {
@@ -457,6 +490,62 @@ $("impFile").addEventListener("change", async e => {
   }
   e.target.value = "";
 });
+
+// ---------- connected calendar (paste a secret iCal link; syncs hourly + on demand) ----------
+async function loadCalendar() {
+  const r = await api("/api/calendar");
+  if (!r.ok) return;
+  const s = r.data;
+  if (!s.configured) {
+    $("calMsg").textContent = "Calendar linking isn’t switched on on the server yet (FEED_ENCRYPTION_KEY missing).";
+    $("calMsg").className = "msg";
+  }
+  $("calForm").classList.toggle("hidden", s.connected);
+  $("calStatusBox").classList.toggle("hidden", !s.connected);
+  if (s.connected) {
+    const c = s.counts || {};
+    const when = s.lastSyncedAt ? new Date(s.lastSyncedAt).toLocaleString() : "never";
+    const bits = [`Last synced ${when}`];
+    if (c.total !== undefined) bits.push(`${c.added || 0} added, ${c.updated || 0} updated, ${c.removed || 0} removed`);
+    if (c.note) bits.push(c.note);
+    $("calStatusText").textContent = `Connected${s.label ? ` (${s.label})` : ""}. ${bits.join(" · ")}.`;
+    if (s.lastStatus && s.lastStatus !== "ok") { $("calMsg").textContent = s.lastStatus; $("calMsg").className = "msg"; }
+  }
+}
+$("calConnect").onclick = async () => {
+  const url = $("calUrl").value.trim();
+  if (!url) { $("calMsg").textContent = "Paste the secret calendar link first."; $("calMsg").className = "msg"; return; }
+  $("calMsg").textContent = "Checking the link…"; $("calMsg").className = "msg";
+  let r = await api("/api/calendar", { method: "PUT", body: { url } });
+  if (!r.ok) { $("calMsg").textContent = r.data.error || "Couldn’t connect that calendar."; return; }
+  $("calUrl").value = "";
+  $("calMsg").textContent = "Connected — importing your shows…"; $("calMsg").className = "msg ok";
+  r = await api("/api/calendar/sync", { method: "POST" });
+  if (r.ok) {
+    const c = r.data.counts || {};
+    $("calMsg").textContent = `Imported ${c.added} new concert(s) (${c.total} in calendar).`;
+  } else {
+    $("calMsg").textContent = r.data.error || "Connected, but the first sync failed — try “Sync now”.";
+  }
+  await loadCalendar();
+  await loadConcerts();
+};
+$("calSync").onclick = async () => {
+  $("calMsg").textContent = "Syncing…"; $("calMsg").className = "msg";
+  const r = await api("/api/calendar/sync", { method: "POST" });
+  if (!r.ok) { $("calMsg").textContent = r.data.error || "Sync failed."; return; }
+  const c = r.data.counts || {};
+  $("calMsg").textContent = `Synced: ${c.added} added, ${c.updated} updated, ${c.removed} removed.`;
+  $("calMsg").className = "msg ok";
+  await loadCalendar();
+  await loadConcerts();
+};
+$("calDisconnect").onclick = async () => {
+  if (!confirm("Disconnect your calendar? Concerts already imported stay in your list.")) return;
+  await api("/api/calendar", { method: "DELETE" });
+  $("calMsg").textContent = "";
+  await loadCalendar();
+};
 
 // ---------- export, feed, profile ----------
 $("expCsv").onclick = async () => {

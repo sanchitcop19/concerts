@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,7 +35,10 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from calendar_connections where enabled")) return this.calendars.filter(c => c.enabled === 1);
+    if (s.includes("from calendar_connections")) return this.calendars.filter(c => c.user_id === a[0]);
     if (s.includes("from concerts where user_id") && s.includes("dedupe_key")) return this.concerts.filter(c => c.user_id === a[0] && c.dedupe_key === a[1]);
+    if (s.includes("from concerts where user_id") && s.includes("source = ?")) return this.concerts.filter(c => c.user_id === a[0] && c.source === a[1] && c.external_id === a[2]);
     if (s.includes("from concerts where id")) return this.concerts.filter(c => c.id === a[0] && c.user_id === a[1]);
     if (s.includes("from concerts where user_id")) {
       return this.concerts.filter(c => c.user_id === a[0])
@@ -47,6 +50,8 @@ class FakeDB {
     const s = sql.replace(/\s+/g, " ").toLowerCase();
     if (s.startsWith("insert into users")) {
       this.users.push({ id: a[0], email: a[1], password_hash: a[2], password_salt: a[3], display_name: a[4], feed_token: a[5], created_at: a[6], updated_at: a[7], is_public: 0, public_slug: null });
+    } else if (s.startsWith("update users set display_name") && a.length === 3) {
+      Object.assign(this.users.find(u => u.id === a[2]), { display_name: a[0], updated_at: a[1] });
     } else if (s.startsWith("update users set display_name")) {
       Object.assign(this.users.find(u => u.id === a[4]), { display_name: a[0], is_public: a[1], public_slug: a[2], updated_at: a[3] });
     } else if (s.startsWith("update users set feed_token")) {
@@ -71,6 +76,14 @@ class FakeDB {
       this.resets = this.resets.filter(x => x.token_hash !== a[0]);
     } else if (s.startsWith("insert into rate_limits")) {
       this.rates.set(a[0], { key: a[0], count: a[1], reset_at: a[2] });
+    } else if (s.startsWith("insert into calendar_connections")) {
+      const row = { id: a[0], user_id: a[1], label: a[2], feed_url_encrypted: a[3], enabled: 1, last_synced_at: null, last_status: "", last_counts: "{}", created_at: a[4], updated_at: a[5] };
+      const i = this.calendars.findIndex(c => c.user_id === a[1]);
+      if (i >= 0) this.calendars[i] = { ...this.calendars[i], ...row, id: this.calendars[i].id }; else this.calendars.push(row);
+    } else if (s.startsWith("update calendar_connections")) {
+      Object.assign(this.calendars.find(c => c.id === a[4]), { last_synced_at: a[0], last_status: a[1], last_counts: a[2], updated_at: a[3] });
+    } else if (s.startsWith("delete from calendar_connections")) {
+      this.calendars = this.calendars.filter(c => c.user_id !== a[0]);
     } else if (s.startsWith("insert into concerts")) {
       const keys = ["id", "user_id", "dedupe_key", "source", "external_id", "date", "bands", "title", "venue", "city", "state", "country", "place", "url", "start_time", "doors_time", "status", "created_at", "updated_at"];
       this.concerts.push(Object.fromEntries(keys.map((k, i) => [k, a[i]])));
@@ -231,6 +244,113 @@ test("unified login-or-signup and email-code sign-in", async () => {
   const bare = { DB: new FakeDB() };
   res = await worker.fetch(req("/api/auth/email-code/request", { method: "POST", body: { email: "dan@example.com" } }), bare, ctx);
   assert.equal(res.status, 503);
+});
+
+test("google oauth sign-in and provider flags", async () => {
+  const ctx = { waitUntil() {} };
+  const bare = { DB: new FakeDB() };
+  let res = await worker.fetch(req("/api/auth/providers"), bare, ctx);
+  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false });
+  res = await worker.fetch(req("/api/auth/google/start"), bare, ctx);
+  assert.equal(res.status, 503);
+
+  const env = { DB: new FakeDB(), GOOGLE_CLIENT_ID: "cid-123", GOOGLE_CLIENT_SECRET: "csecret", APP_BASE_URL: "https://app.example.com" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  res = await call("/api/auth/providers");
+  assert.equal((await res.json()).google, true);
+
+  res = await call("/api/auth/google/start");
+  assert.equal(res.status, 302);
+  const loc = res.headers.get("Location");
+  assert.match(loc, /^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?/);
+  assert.match(loc, /client_id=cid-123/);
+  assert.match(loc, /redirect_uri=http%3A%2F%2Ftest%2Fapi%2Fauth%2Fgoogle%2Fcallback/);
+  const state = decodeURIComponent(res.headers.get("Set-Cookie").match(/stubs_oauth_state=([^;]+)/)[1]);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes("oauth2.googleapis.com/token")) return { ok: true, status: 200, json: async () => ({ access_token: "tok-1" }) };
+    if (String(url).includes("openidconnect.googleapis.com/v1/userinfo")) return { ok: true, status: 200, json: async () => ({ email: "Gina@Example.com", email_verified: true, name: "Gina G" }) };
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  try {
+    res = await call(`/api/auth/google/callback?code=abc&state=wrong`, { cookie: `stubs_oauth_state=${state}` });
+    assert.equal(res.status, 400);
+    res = await call(`/api/auth/google/callback?code=abc&state=${state}`, { cookie: `stubs_oauth_state=${state}` });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get("Location"), "https://app.example.com/");
+    const sessionCookie = res.headers.get("Set-Cookie").match(/stubs_session=([^;,]+)/)[1];
+    res = await call("/api/auth/me", { cookie: `stubs_session=${sessionCookie}` });
+    const me = (await res.json()).user;
+    assert.equal(me.email, "gina@example.com");
+    assert.equal(me.displayName, "Gina G");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("calendar connect, sync, scheduled cron, deletions", async () => {
+  const ctx = { waitUntil() {} };
+  const icsFor = events => ["BEGIN:VCALENDAR", "VERSION:2.0", ...events, "END:VCALENDAR"].join("\r\n");
+  const ev1 = `BEGIN:VEVENT\r\nUID:g1@google.com\r\nDTSTART;TZID=America/New_York:${futureKey(20).replaceAll("-", "")}T200000\r\nSUMMARY:Glass Harbor / Nightjar @ The Fillmore\r\nLOCATION: The Fillmore, San Francisco, California, United States\r\nDESCRIPTION:Doors 7pm. Tickets: https://www.ticketmaster.com/glass/event/tm1\r\nEND:VEVENT`;
+  const ev2 = `BEGIN:VEVENT\r\nUID:g2@google.com\r\nDTSTART;VALUE=DATE:${futureKey(25).replaceAll("-", "")}\r\nSUMMARY:Second Band @ Small Hall\r\nLOCATION: Small Hall, Boston, Massachusetts, United States\r\nEND:VEVENT`;
+  const ev3 = `BEGIN:VEVENT\r\nUID:g3@google.com\r\nDTSTART;TZID=America/Chicago:${futureKey(30).replaceAll("-", "")}T193000\r\nSUMMARY:Cron Band @ Chicago Hall\r\nLOCATION: Chicago Hall, Chicago, Illinois, United States\r\nEND:VEVENT`;
+  let icsNow = icsFor([ev1, ev2]);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => icsNow });
+  try {
+    // without an encryption key, connecting is a clear 503 (after login)
+    const bare = { DB: new FakeDB() };
+    let res = await worker.fetch(req("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } }), bare, ctx);
+    const bareCookie = res.headers.get("Set-Cookie").split(";")[0];
+    res = await worker.fetch(req("/api/calendar", { method: "PUT", cookie: bareCookie, body: { url: "https://calendar.example.com/basic.ics" } }), bare, ctx);
+    assert.equal(res.status, 503);
+
+    const keyB64 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+    const env = { DB: new FakeDB(), FEED_ENCRYPTION_KEY: keyB64 };
+    const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+    res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+    const cookie = res.headers.get("Set-Cookie").split(";")[0];
+
+    res = await call("/api/calendar", { method: "PUT", cookie, body: { url: "https://calendar.example.com/basic.ics" } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).connected, true);
+    assert.ok(!env.DB.calendars[0].feed_url_encrypted.includes("calendar.example.com"), "feed URL stored encrypted");
+
+    res = await call("/api/calendar/sync", { method: "POST", cookie });
+    assert.equal(res.status, 200);
+    let counts = (await res.json()).counts;
+    assert.deepEqual([counts.added, counts.total], [2, 2]);
+
+    res = await call("/api/concerts?limit=50", { cookie });
+    let list = (await res.json()).concerts;
+    const glass = list.find(c => c.bands.includes("Glass Harbor"));
+    assert.equal(glass.startTime, "20:00");
+    assert.equal(glass.doorsTime, "19:00");
+    assert.equal(glass.source, "calendar");
+
+    // idempotent re-sync, then a deletion in the feed removes ev2
+    res = await call("/api/calendar/sync", { method: "POST", cookie });
+    counts = (await res.json()).counts;
+    assert.deepEqual([counts.added, counts.updated, counts.removed], [0, 0, 0]);
+    icsNow = icsFor([ev1]);
+    res = await call("/api/calendar/sync", { method: "POST", cookie });
+    counts = (await res.json()).counts;
+    assert.equal(counts.removed, 1);
+
+    // hourly cron picks up a newly added event
+    icsNow = icsFor([ev1, ev3]);
+    const cronCtx = { promises: [], waitUntil(p) { this.promises.push(p); } };
+    await worker.scheduled({}, env, cronCtx);
+    await Promise.all(cronCtx.promises);
+    res = await call("/api/concerts?limit=50", { cookie });
+    list = (await res.json()).concerts;
+    assert.ok(list.some(c => c.bands.includes("Cron Band")));
+
+    res = await call("/api/calendar", { method: "DELETE", cookie });
+    assert.equal(res.status, 200);
+    res = await call("/api/calendar", { cookie });
+    assert.equal((await res.json()).connected, false);
+  } finally { globalThis.fetch = realFetch; }
 });
 
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {

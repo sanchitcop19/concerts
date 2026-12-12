@@ -5,6 +5,8 @@
 //                                                    login-or-signup logs in existing users,
 //                                                    creates the account otherwise (one form)
 //   POST /api/auth/email-code/request | verify     passwordless 6-digit email code sign-in
+//   GET  /api/auth/providers                       which sign-in methods are configured
+//   GET  /api/auth/google/start | callback         one-click Google sign-in (OAuth2)
 //   GET  /api/auth/me
 //   POST /api/auth/reset-request | reset           (email via Resend when configured)
 //   PUT  /api/me/profile                           display name + public profile slug
@@ -14,6 +16,8 @@
 //   PUT/DELETE      /api/concerts/:id
 //   GET             /api/concerts/export.csv       my concerts as CSV
 //   GET             /api/feed/:token.ics           subscribable calendar feed (token = secret)
+//   GET/PUT/DELETE  /api/calendar                  my connected calendar feed (URL encrypted at rest)
+//   POST            /api/calendar/sync             import now (also hourly via Cron Trigger)
 //   GET             /api/public/:slug              public profile, only if the user opted in
 //   GET             /api/search/ticketmaster|songkick|setlistfm?q=&from=&to=
 //                                                    live event search; keys stay server-side
@@ -244,6 +248,13 @@ const q = {
   rateGet: "SELECT count, reset_at FROM rate_limits WHERE key = ?",
   ratePut: "INSERT INTO rate_limits (key,count,reset_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET count = excluded.count, reset_at = excluded.reset_at",
   concertByDedupe: "SELECT * FROM concerts WHERE user_id = ? AND dedupe_key = ?",
+  concertBySourceExt: "SELECT * FROM concerts WHERE user_id = ? AND source = ? AND external_id = ?",
+  calGet: "SELECT * FROM calendar_connections WHERE user_id = ?",
+  calAllEnabled: "SELECT * FROM calendar_connections WHERE enabled = 1",
+  calPut: "INSERT INTO calendar_connections (id,user_id,label,feed_url_encrypted,enabled,created_at,updated_at) VALUES (?,?,?,?,1,?,?) ON CONFLICT(user_id) DO UPDATE SET label = excluded.label, feed_url_encrypted = excluded.feed_url_encrypted, enabled = 1, updated_at = excluded.updated_at",
+  calDel: "DELETE FROM calendar_connections WHERE user_id = ?",
+  calUpdSync: "UPDATE calendar_connections SET last_synced_at = ?, last_status = ?, last_counts = ?, updated_at = ? WHERE id = ?",
+  updateDisplayName: "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
   concertById: "SELECT * FROM concerts WHERE id = ? AND user_id = ?",
   concertList: "SELECT * FROM concerts WHERE user_id = ? ORDER BY date DESC, created_at DESC",
   insertConcert: "INSERT INTO concerts (id,user_id,dedupe_key,source,external_id,date,bands,title,venue,city,state,country,place,url,start_time,doors_time,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -298,14 +309,15 @@ const err = (request, env, status, message) => respond(request, env, { error: me
 async function readJson(request) {
   try { return await request.json(); } catch (e) { return null; }
 }
-function cookieToken(request) {
+function cookieValue(request, name) {
   const raw = request.headers.get("Cookie") || "";
   for (const part of raw.split(";")) {
-    const [k, v] = part.trim().split("=");
-    if (k === COOKIE && v) return decodeURIComponent(v);
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name && rest.length) return decodeURIComponent(rest.join("="));
   }
   return "";
 }
+const cookieToken = request => cookieValue(request, COOKIE);
 function sessionCookie(request, token, maxAgeSec) {
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   return `${COOKIE}=${encodeURIComponent(token)}; HttpOnly${secure}; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
@@ -347,6 +359,161 @@ async function requireAuth(request, env) {
 }
 const clientIp = request => request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
 
+// ---------- calendar feed sync (user connects a secret iCal link; we import/resolve shows) ----------
+async function encryptionKey(env) {
+  if (!env.FEED_ENCRYPTION_KEY) return null;
+  try {
+    return await crypto.subtle.importKey("raw", unb64url(env.FEED_ENCRYPTION_KEY.trim()), "AES-GCM", false, ["encrypt", "decrypt"]);
+  } catch (e) { return null; }
+}
+async function encryptText(env, plaintext) {
+  const key = await encryptionKey(env);
+  if (!key) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(plaintext));
+  return `v1:${b64url(iv)}:${b64url(new Uint8Array(ct))}`;
+}
+async function decryptText(env, stored) {
+  const key = await encryptionKey(env);
+  if (!key || !stored) return null;
+  try {
+    const [ver, ivB64, ctB64] = String(stored).split(":");
+    if (ver !== "v1") return null;
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64url(ivB64) }, key, unb64url(ctB64));
+    return new TextDecoder().decode(pt);
+  } catch (e) { return null; }
+}
+const LINK_HINT = /ticketmaster|songkick|setlist\.fm|concertarchives|bandsintown/i;
+function parseIcs(text) {
+  const lines = String(text || "").replace(/\r?\n[ \t]/g, "").split(/\r?\n/);
+  const events = []; let cur = null;
+  const un = v => v.replace(/\\n/gi, "\n").replace(/\\,/g, ",").replace(/\\;/g, ";").replace(/\\\\/g, "\\");
+  for (const line of lines) {
+    if (line === "BEGIN:VEVENT") cur = {};
+    else if (line === "END:VEVENT") { if (cur) events.push(cur); cur = null; }
+    else if (cur && line.includes(":")) {
+      const i = line.indexOf(":"), name = line.slice(0, i), value = line.slice(i + 1);
+      const key = name.split(";")[0].toUpperCase();
+      if (key === "DTSTART") {
+        if (value.length === 8) { cur.date = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`; cur.startTime = ""; }
+        else if (value.endsWith("Z")) {
+          const d = new Date(Date.UTC(+value.slice(0, 4), +value.slice(4, 6) - 1, +value.slice(6, 8), +value.slice(9, 11), +value.slice(11, 13)));
+          cur.date = d.toISOString().slice(0, 10);
+          cur.startTime = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+        } else { cur.date = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`; cur.startTime = `${value.slice(9, 11)}:${value.slice(11, 13)}`; }
+      } else if (["SUMMARY", "LOCATION", "DESCRIPTION", "URL", "STATUS", "UID"].includes(key)) {
+        cur[key.toLowerCase()] = un(value).trim();
+      }
+    }
+  }
+  return events;
+}
+function icsEventToCandidate(ev) {
+  if (!ev.date || !ev.summary || !isValidDateKey(ev.date)) return null;
+  const desc = ev.description || "", urlField = ev.url || "";
+  const ca = (urlField + " " + desc).match(/https:\/\/www\.concertarchives\.org[^\s"<>\\]+/);
+  const isCa = !!ca;
+  if (!isCa && !ev.summary.includes(" @ ") && !LINK_HINT.test(desc + " " + urlField)) return null;
+  let url = isCa ? ca[0].replace(/[.,);]+$/, "") : httpsUrl(urlField) || ((desc.match(/https?:\/\/[^\s"<>\\]+/) || [])[0] || "").replace(/[.,);]+$/, "");
+  if (url && !/^https:\/\//.test(url)) url = "";
+  const at = ev.summary.lastIndexOf(" @ ");
+  const bands = splitBands(at >= 0 ? ev.summary.slice(0, at) : ev.summary);
+  const venue = at >= 0 ? ev.summary.slice(at + 3).trim() : "";
+  let location = ev.location || "";
+  if (venue && location.startsWith(venue + ",")) location = location.slice(venue.length + 1).trim();
+  const parts = location.split(",").map(s => s.trim()).filter(Boolean);
+  let doorsT = doorsFromText(desc, ev.startTime || "");
+  if (doorsT === (ev.startTime || "")) doorsT = "";
+  return normalizeCandidate({
+    source: isCa ? "concertarchives" : "calendar",
+    externalId: isCa ? "" : (ev.uid || ""),
+    date: ev.date, bands, venue, startTime: ev.startTime || "", doorsTime: doorsT,
+    city: parts[0] || "", state: parts.length > 2 ? parts[1] : "", country: parts.length > 1 ? parts.at(-1) : "", place: location,
+    url, status: (ev.status || "").toUpperCase() === "CANCELLED" ? "cancelled" : ev.date > todayKey() ? "upcoming" : "past",
+  });
+}
+function mergeCalendarCandidate(row, cand) {
+  const calendarOwned = row.source === "calendar";
+  const m = { ...row };
+  if (calendarOwned) { m.bands = cand.bands; m.title = cand.title; m.source = cand.source; m.externalId = cand.externalId; }
+  if (cand.date) m.date = cand.date;
+  if (cand.venue) m.venue = cand.venue;
+  if (cand.city) m.city = cand.city;
+  if (cand.state) m.state = cand.state;
+  if (cand.country) m.country = cand.country;
+  if (cand.place) m.place = cand.place;
+  if (!calendarOwned && row.source !== "concertarchives" && cand.url) m.url = cand.url;
+  if (cand.startTime) m.startTime = cand.startTime;
+  if (cand.doorsTime) m.doorsTime = cand.doorsTime;
+  if (row.status !== "cancelled") m.status = cand.status;
+  return m;
+}
+async function fetchCalendarText(feedUrl) {
+  const res = await fetch(feedUrl, {
+    headers: { "User-Agent": "stubs-calendar-sync", Accept: "text/calendar, */*" },
+    signal: AbortSignal.timeout(20_000),
+  }).catch(() => null);
+  if (!res || !res.ok) throw new Error(`feed fetch failed (${res ? `HTTP ${res.status}` : "network error"})`);
+  const text = await res.text();
+  if (!text.includes("BEGIN:VCALENDAR")) throw new Error("that link didn’t return a calendar");
+  return text;
+}
+async function syncCalendarConnection(env, conn) {
+  const feedUrl = await decryptText(env, conn.feed_url_encrypted);
+  if (!feedUrl) throw new Error("calendar link could not be decrypted (check FEED_ENCRYPTION_KEY)");
+  const text = await fetchCalendarText(feedUrl);
+  const candidates = parseIcs(text).map(icsEventToCandidate).filter(Boolean);
+  const existing = await listUserConcerts(env.DB, conn.user_id);
+  const byUrl = new Map(), byExt = new Map();
+  const indexRow = r => {
+    if (r.url) byUrl.set(r.url.replace(/\/$/, "").toLowerCase(), r);
+    if (r.externalId) byExt.set(`${r.source}:${r.externalId}`, r);
+  };
+  existing.forEach(indexRow);
+  const matchedIds = new Set();
+  const feedKeys = new Set();
+  let added = 0, updated = 0, skipped = 0;
+  for (const cand of candidates) {
+    feedKeys.add(cand.source === "concertarchives" ? `u:${cand.url.toLowerCase()}` : `x:${cand.externalId}`);
+    let row = (cand.source === "concertarchives" && cand.url && byUrl.get(cand.url.replace(/\/$/, "").toLowerCase())) || null;
+    if (!row && cand.externalId) row = byExt.get(`${cand.source}:${cand.externalId}`) || null;
+    if (!row && cand.venue) {
+      const want = cand.bands.map(normKey);
+      row = existing.find(r => !matchedIds.has(r.id) && r.date === cand.date && normKey(r.venue) === normKey(cand.venue)
+        && !(r.source === "calendar" && r.externalId && cand.source === "calendar" && cand.externalId !== r.externalId)
+        && want.some(w => (r.bands || []).some(b => { const h = normKey(b); return w && h && (w === h || w.includes(h) || h.includes(w)); }))) || null;
+    }
+    if (!row) {
+      if (cand.status === "cancelled") { skipped++; continue; }
+      try {
+        const created = await insertConcert(env.DB, conn.user_id, cand);
+        matchedIds.add(created.id); existing.push(created); indexRow(created); added++;
+      } catch (e) { skipped++; }
+      continue;
+    }
+    matchedIds.add(row.id);
+    const merged = mergeCalendarCandidate(row, cand);
+    if (JSON.stringify(merged) !== JSON.stringify(row)) {
+      await run(env.DB, q.updateConcert, dedupeKey(merged), ...concertParams(conn.user_id, merged), now(), row.id, conn.user_id);
+      Object.assign(row, merged);
+      updated++;
+    }
+  }
+  const gone = existing.filter(r => !matchedIds.has(r.id) && (
+    (r.source === "calendar" && r.externalId && !feedKeys.has(`x:${r.externalId}`)) ||
+    (r.source === "concertarchives" && r.url && !feedKeys.has(`u:${r.url.replace(/\/$/, "").toLowerCase()}`))));
+  let removed = 0;
+  const counts = { added, updated, skipped, removed: 0, total: candidates.length };
+  if (gone.length > 10) {
+    counts.note = `${gone.length} shows missing from feed — deletions skipped (guard)`;
+  } else {
+    for (const r of gone) { await run(env.DB, q.deleteConcert, r.id, conn.user_id); removed++; }
+    counts.removed = removed;
+  }
+  await run(env.DB, q.calUpdSync, now(), "ok", JSON.stringify(counts), now(), conn.id);
+  return counts;
+}
+
 // ---------- route handlers ----------
 const generateEmailCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
 const emailCodeHash = (email, code) => sha256hex(`${email}:${code}`);
@@ -371,6 +538,112 @@ async function createPasswordUser(env, { email, password, displayName = "" }) {
   };
   await run(env.DB, q.insertUser, user.id, user.email, user.password_hash, user.password_salt, user.display_name, user.feed_token, t, t);
   return user;
+}
+const authProviders = env => ({
+  password: true,
+  google: !!env.GOOGLE_CLIENT_ID,
+  emailCode: !!(env.RESEND_API_KEY && env.MAIL_FROM),
+  calendar: !!env.FEED_ENCRYPTION_KEY,
+});
+// ---------- Google one-click sign-in (OAuth2 authorization-code flow) ----------
+const OAUTH_COOKIE = "stubs_oauth_state";
+const googleRedirectUri = request => `${new URL(request.url).origin}/api/auth/google/callback`;
+function handleGoogleStart(request, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(request, env, 503, "Google sign-in isn’t configured on the server yet (GOOGLE_CLIENT_ID missing).");
+  const state = randomToken(24);
+  const p = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID, redirect_uri: googleRedirectUri(request),
+    response_type: "code", scope: "openid email profile", state, prompt: "select_account",
+  });
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `https://accounts.google.com/o/oauth2/v2/auth?${p}`,
+      "Set-Cookie": `${OAUTH_COOKIE}=${encodeURIComponent(state)}; HttpOnly${secure}; SameSite=Lax; Path=/api/auth/google/; Max-Age=600`,
+      ...corsHeaders(request, env),
+    },
+  });
+}
+async function handleGoogleCallback(request, env) {
+  const url = new URL(request.url);
+  const fail = (status, message) => err(request, env, status, message);
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return fail(503, "Google sign-in isn’t configured on the server yet.");
+  const code = url.searchParams.get("code") || "";
+  const state = url.searchParams.get("state") || "";
+  if (!code || !state || state !== cookieValue(request, OAUTH_COOKIE)) return fail(400, "Google sign-in expired or didn’t match — try again.");
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      code, client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET,
+      redirect_uri: googleRedirectUri(request), grant_type: "authorization_code",
+    }),
+  }).catch(() => null);
+  if (!tokenRes?.ok) return fail(502, "Google sign-in failed at the token step.");
+  const { access_token } = await tokenRes.json().catch(() => ({}));
+  if (!access_token) return fail(502, "Google sign-in failed at the token step.");
+  const infoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+    headers: { Authorization: `Bearer ${access_token}` },
+  }).catch(() => null);
+  if (!infoRes?.ok) return fail(502, "Google sign-in failed fetching your profile.");
+  const info = await infoRes.json().catch(() => ({}));
+  const email = String(info.email || "").trim().toLowerCase();
+  if (!isValidEmail(email) || info.email_verified !== true) return fail(400, "Google didn’t verify that email address.");
+  const existing = await first(env.DB, q.userByEmail, email);
+  let user = existing || (await getOrCreateAccessUser(env, email));
+  if (!existing && info.name) {
+    await run(env.DB, q.updateDisplayName, String(info.name).slice(0, 80), now(), user.id);
+    user = (await first(env.DB, q.userById, user.id)) || user;
+  }
+  const cookie = await createSession(request, env, user.id);
+  const dest = `${(env.APP_BASE_URL || new URL(request.url).origin).replace(/\/$/, "")}/`;
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: dest,
+      "Set-Cookie": `${cookie}, ${OAUTH_COOKIE}=; HttpOnly; Path=/api/auth/google/; Max-Age=0`,
+      ...corsHeaders(request, env),
+    },
+  });
+}
+// ---------- connected calendar (paste a secret iCal link; hourly cron + manual sync) ----------
+async function handleCalendarStatus(request, env, user) {
+  const conn = await first(env.DB, q.calGet, user.id);
+  let counts = {};
+  try { counts = JSON.parse(conn?.last_counts || "{}"); } catch (e) { counts = {}; }
+  return respond(request, env, {
+    configured: !!(await encryptionKey(env)),
+    connected: !!conn, label: conn?.label || "",
+    lastSyncedAt: conn?.last_synced_at || null, lastStatus: conn?.last_status || "", counts,
+  });
+}
+async function handleCalendarPut(request, env, user) {
+  if (!(await encryptionKey(env))) return err(request, env, 503, "Calendar linking isn’t configured on the server yet (FEED_ENCRYPTION_KEY missing).");
+  const body = await readJson(request);
+  let raw = String(body?.url || "").trim();
+  if (raw.toLowerCase().startsWith("webcal://")) raw = "https://" + raw.slice("webcal://".length);
+  let parsed;
+  try { parsed = new URL(raw); } catch (e) { return err(request, env, 400, "Paste a valid link first."); }
+  if (parsed.protocol !== "https:") return err(request, env, 400, "The calendar link must start with https://");
+  try { await fetchCalendarText(parsed.toString()); }
+  catch (e) { return err(request, env, 400, `Couldn’t read that link: ${e.message}. Use the secret iCal address of a dedicated Concerts calendar.`); }
+  const encrypted = await encryptText(env, parsed.toString());
+  const existing = await first(env.DB, q.calGet, user.id);
+  const t = now();
+  await run(env.DB, q.calPut, existing?.id || newId(), user.id, String(body?.label || "My concerts calendar").slice(0, 80), encrypted, t, t);
+  return handleCalendarStatus(request, env, user);
+}
+async function handleCalendarSync(request, env, user) {
+  const conn = await first(env.DB, q.calGet, user.id);
+  if (!conn) return err(request, env, 404, "No calendar connected yet.");
+  try {
+    const counts = await syncCalendarConnection(env, conn);
+    return respond(request, env, { ok: true, counts });
+  } catch (e) {
+    await run(env.DB, q.calUpdSync, now(), `sync failed: ${String(e.message || e).slice(0, 120)}`, conn.last_counts || "{}", now(), conn.id).catch(() => {});
+    return err(request, env, 502, `Sync failed: ${e.message || e}`);
+  }
 }
 async function handleSignup(request, env) {
   const body = await readJson(request);
@@ -576,6 +849,9 @@ export default {
       if (method === "POST" && path === "/api/auth/login-or-signup") return handleLoginOrSignup(request, env);
       if (method === "POST" && path === "/api/auth/email-code/request") return handleEmailCodeRequest(request, env);
       if (method === "POST" && path === "/api/auth/email-code/verify") return handleEmailCodeVerify(request, env);
+      if (method === "GET" && path === "/api/auth/providers") return respond(request, env, authProviders(env));
+      if (method === "GET" && path === "/api/auth/google/start") return handleGoogleStart(request, env);
+      if (method === "GET" && path === "/api/auth/google/callback") return handleGoogleCallback(request, env);
       if (method === "POST" && path === "/api/auth/logout") {
         const token = cookieToken(request);
         if (token) await run(env.DB, q.deleteSession, await sha256hex(token));
@@ -612,6 +888,10 @@ export default {
         await run(env.DB, q.updateProfile, displayName, isPublic, slug || null, now(), user.id);
         return respond(request, env, { user: publicUser(await first(env.DB, q.userById, user.id)) });
       }
+      if (path === "/api/calendar" && method === "GET") return handleCalendarStatus(request, env, user);
+      if (path === "/api/calendar" && method === "PUT") return handleCalendarPut(request, env, user);
+      if (path === "/api/calendar" && method === "DELETE") { await run(env.DB, q.calDel, user.id); return respond(request, env, { ok: true }); }
+      if (path === "/api/calendar/sync" && method === "POST") return handleCalendarSync(request, env, user);
       if (method === "POST" && path === "/api/me/feed-token/rotate") {
         const token = randomToken(24);
         await run(env.DB, q.updateFeed, token, now(), user.id);
@@ -684,6 +964,21 @@ export default {
       console.error("stubs-api error", e);
       return err(request, env, 500, "Something went wrong on the server.");
     }
+  },
+
+  // Hourly Cron Trigger: sync every connected calendar feed.
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil((async () => {
+      if (!(await encryptionKey(env))) return;
+      const conns = await all(env.DB, q.calAllEnabled).catch(() => []);
+      for (const conn of conns) {
+        try { await syncCalendarConnection(env, conn); }
+        catch (e) {
+          console.error("calendar sync failed", conn.id, e);
+          await run(env.DB, q.calUpdSync, now(), `sync failed: ${String(e.message || e).slice(0, 120)}`, conn.last_counts || "{}", now(), conn.id).catch(() => {});
+        }
+      }
+    })());
   },
 };
 
