@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = []; this.reminders = []; this.prefs = []; this.notifSent = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = []; this.reminders = []; this.prefs = []; this.notifSent = []; this.externalEvents = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,6 +35,7 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from external_events")) return this.externalEvents.filter(r => r.metro_key === a[0] && r.date >= a[1] && r.date <= a[2]);
     if (s.includes("from show_decisions where decision")) return [...new Map(this.decisions.filter(r => r.decision === "going").map(r => [r.user_id, { user_id: r.user_id }])).values()];
     if (s.includes("from show_decisions")) return this.decisions.filter(r => r.user_id === a[0]);
     if (s.includes("from reminders_sent")) return this.reminders.filter(r => r.user_id === a[0] && r.identity_key === a[1] && r.show_date === a[2]);
@@ -1140,6 +1141,41 @@ test("unified search merges sources, attraction fallback, then musicbrainz fallb
     assert.deepEqual(body.results[0].bands, ["Glass Harbor"]);
     assert.equal(body.results[0].venue, "Neptune Theatre");
     assert.equal(body.results[0].date, "2019-05-17");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("external (bandsintown) events merge into discover deduped", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  const btPayload = (externalId, bands, venue, date) => JSON.stringify({
+    source: "bandsintown", externalId, date, bands, title: "", venue, city: "New York", state: "NY",
+    country: "United States", place: "New York, NY", url: `https://www.bandsintown.com/e/${externalId}`,
+    startTime: "20:00", doorsTime: "", status: "upcoming", image: "",
+  });
+  env.DB.externalEvents.push(
+    { source: "bandsintown", external_id: "bt1", metro_key: "newyork", date: futureKey(12), payload: btPayload("bt1", ["BT Band"], "BT Hall", futureKey(12)), fetched_at: 1 },
+    { source: "bandsintown", external_id: "bt2", metro_key: "newyork", date: futureKey(10), payload: btPayload("bt2", ["Glass Harbor"], "Neptune Theatre", futureKey(10)), fetched_at: 1 },
+  );
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ _embedded: { events: [{
+    id: "tm-rock", name: "Glass Harbor", url: "https://www.ticketmaster.com/tm-rock",
+    dates: { start: { localDate: futureKey(10), localTime: "20:00:00" }, status: { code: "onsale" } },
+    _embedded: {
+      venues: [{ name: "Neptune Theatre", city: { name: "New York" }, state: { name: "New York" }, country: { name: "United States" } }],
+      attractions: [{ name: "Glass Harbor" }],
+    },
+  }] } }) });
+  try {
+    res = await call("/api/discover?city=New%20York&segment=all", { cookie });
+    assert.equal(res.status, 200);
+    const shows = (await res.json()).shows;
+    assert.ok(shows.some(s => s.venue === "BT Hall" && s.source === "bandsintown"), "bandsintown-only venue merged in");
+    const neptune = shows.filter(s => s.venue === "Neptune Theatre");
+    assert.equal(neptune.length, 1, "TM/Bandsintown duplicate collapsed");
+    assert.equal(neptune[0].source, "ticketmaster");
   } finally { globalThis.fetch = realFetch; }
 });
 

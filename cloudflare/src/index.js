@@ -325,6 +325,7 @@ const q = {
   decPut: "INSERT INTO show_decisions (user_id,identity_key,decision,snapshot,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,identity_key) DO UPDATE SET decision = excluded.decision, snapshot = excluded.snapshot, updated_at = excluded.updated_at",
   decDel: "DELETE FROM show_decisions WHERE user_id = ? AND identity_key = ?",
   decGoingUsers: "SELECT DISTINCT user_id FROM show_decisions WHERE decision = 'going'",
+  extEvents: "SELECT payload FROM external_events WHERE metro_key = ? AND date >= ? AND date <= ?",
   prefGet: "SELECT * FROM notification_prefs WHERE user_id = ?",
   prefAll: "SELECT * FROM notification_prefs",
   prefPut: "INSERT INTO notification_prefs (user_id,going_reminders,reminder_lead_days,new_show_alerts,tracked_artists,tracked_venues,digest_cadence,onsale_alerts,alert_cities,last_checked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET going_reminders = excluded.going_reminders, reminder_lead_days = excluded.reminder_lead_days, new_show_alerts = excluded.new_show_alerts, tracked_artists = excluded.tracked_artists, tracked_venues = excluded.tracked_venues, digest_cadence = excluded.digest_cadence, onsale_alerts = excluded.onsale_alerts, alert_cities = excluded.alert_cities, updated_at = excluded.updated_at",
@@ -1227,6 +1228,21 @@ async function handleDiscover(request, env, user, url) {
           }
         }
       } catch (e) { /* venue feeds are best-effort */ }
+    }
+    // Merge externally populated events (Bandsintown via populate script), deduped likewise.
+    if (city) {
+      try {
+        const rows = await all(env.DB, q.extEvents, normKey(city), from, to);
+        const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+        const seenFp = new Set(mapped.map(fp));
+        for (const r of rows) {
+          let cand = null;
+          try { cand = normalizeCandidate(JSON.parse(r.payload || "{}")); } catch (e) { cand = null; }
+          if (!cand) continue;
+          const full = { ...cand, genre: "", segment: "Music", priceMin: null, priceMax: null, currency: "", ticketStatus: "" };
+          if (!seenFp.has(fp(full))) { mapped.push(full); seenFp.add(fp(full)); }
+        }
+      } catch (e) { /* external events are best-effort enrichment */ }
     }
     pool = mapped.filter(c => {
       if (c.status === "cancelled") return false;

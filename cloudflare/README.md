@@ -71,6 +71,15 @@ STUBS_EMAIL=you@example.com STUBS_PASSWORD=... node scripts/audit-venues.mjs "" 
 
 It logs in, pages through each metro's Discover feed (180 days, all segments), and reports which checklist venues never appear. A venue can be legitimately absent if it has no listed shows in the window — the audit catches the systematic gaps (pagination, city matching, classification filters), which the fetcher is built to avoid: all TM pages (cap 10×100), no classification pre-filter, 25-mile metro radius instead of exact city strings, and Songkick's separate inventory merged in when configured.
 
+## Populating extra inventory from Bandsintown (optional, Apify)
+
+Bandsintown has the deepest indie-venue coverage but no public multi-artist API (artist keys are single-artist; platform access is partnership-only). The packaged route is the community Apify actor (`aitorsm--bandsintown-events`): instant token at apify.com, pay-per-result (~$10 per 1,000 events; free-plan credits cover a few hundred). `scripts/populate-bandsintown.mjs` pulls city listings (owner's cities first, capped per metro), normalizes them, and loads them into the `external_events` D1 table, which Discover merges deduped against Ticketmaster/SeatGeek/PredictHQ. Re-run weekly or whenever you want a refresh — rows upsert by Bandsintown event ID.
+
+```sh
+APIFY_TOKEN=... node scripts/populate-bandsintown.mjs --metros=8 --max-per-metro=150   # from cloudflare/
+APIFY_TOKEN=... node scripts/populate-bandsintown.mjs Seattle "New York"               # specific metros
+```
+
 ## Run it locally
 
 ```sh

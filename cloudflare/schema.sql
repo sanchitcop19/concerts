@@ -59,6 +59,19 @@ CREATE TABLE IF NOT EXISTS notifications_sent (
   PRIMARY KEY (user_id, dedupe_key)
 );
 
+-- Externally populated events (e.g. Bandsintown via scripts/populate-bandsintown.mjs),
+-- merged into Discover deduped against the live sources. Payload is a normalized candidate.
+CREATE TABLE IF NOT EXISTS external_events (
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  metro_key TEXT NOT NULL,
+  date TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL,
+  PRIMARY KEY (source, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_external_events_metro_date ON external_events(metro_key, date);
+
 -- Day-before reminder dedupe (one email per user+show+date).
 CREATE TABLE IF NOT EXISTS reminders_sent (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
