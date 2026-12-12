@@ -28,10 +28,11 @@ cd cloudflare              # this folder
    ```
 
 2. **Add the API keys (server-side secrets, never in the app)**
-   Get free keys: [Ticketmaster](https://developer.ticketmaster.com/), [Songkick](https://www.songkick.com/developer) (by application), [setlist.fm](https://www.setlist.fm/settings/api). Then:
+   Get free keys: [Ticketmaster](https://developer.ticketmaster.com/), [SeatGeek](https://seatgeek.github.io/) (create a SeatGeek account, request a `client_id` on the developers page — instant, no redirect URI needed), [Songkick](https://www.songkick.com/developer) (by application — optional; SeatGeek covers most of the same indie inventory), [setlist.fm](https://www.setlist.fm/settings/api). Then:
    ```sh
    wrangler secret put TICKETMASTER_API_KEY
-   wrangler secret put SONGKICK_API_KEY      # optional but recommended
+   wrangler secret put SEATGEEK_CLIENT_ID    # second inventory source (merged into Discover)
+   wrangler secret put SONGKICK_API_KEY      # optional, only if approved
    wrangler secret put SETLISTFM_API_KEY
    ```
    Optional password-reset email (free [Resend](https://resend.com) account, domain verified): `wrangler secret put RESEND_API_KEY` and `wrangler secret put MAIL_FROM`. Without these, reset requests still return success but no email is sent. The same Resend setup powers passwordless email-code sign-in. **Or skip Resend entirely:** once a custom domain is on Cloudflare DNS, enable **Email Service** for it in the dashboard, uncomment the `send_email` binding in `wrangler.toml`, set `MAIL_FROM` (e.g. `Stubs <noreply@yourdomain.com>`), and redeploy — the Worker automatically prefers Cloudflare Email Service when the binding is present.
@@ -97,7 +98,7 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET/PUT/DELETE /api/calendar`, `POST /api/calendar/sync` | connected calendar feed (encrypted at rest; hourly cron sync) | yes |
 | `GET /api/feed/:token.ics` | subscribable calendar (token is the secret) | token |
 | `GET /api/public/:slug` | public profile if opted in | — |
-| `GET /api/search/ticketmaster\|songkick\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |
+| `GET /api/search/ticketmaster\|songkick\|seatgeek\|setlistfm?q=&from=&to=` | live search, keys server-side | yes |
 | `GET /api/spotify/connect`, `/callback`, `/status`; `DELETE /api/spotify` | link Spotify (top artists → recommendations), tokens encrypted | yes |
 | `GET /api/recommendations?refresh=1` | taste profile (concert history + Spotify) + scored upcoming shows near your cities, 6h cached | yes |
 | `POST /api/concerts/:id/setlist-playlist` | build (once, then reuse) a private Spotify playlist from that show’s setlist.fm setlist; needs the user’s Spotify connection + `SETLISTFM_API_KEY` | yes |

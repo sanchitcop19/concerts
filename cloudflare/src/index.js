@@ -165,6 +165,35 @@ function mapSongkickEvent(ev) {
     status: dateKey > todayKey() ? "upcoming" : "past",
   });
 }
+function mapSeatgeekEvent(ev) {
+  const local = String(ev.datetime_local || "");
+  const dateKey = local.slice(0, 10);
+  const performers = [...(ev.performers || [])].sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
+  const bands = performers.map(p => p.name).filter(Boolean);
+  const venue = ev.venue || {};
+  const titleRaw = ev.short_title || ev.title || "";
+  return normalizeCandidate({
+    source: "seatgeek", externalId: String(ev.id || ""), dateKey,
+    startT: ev.time_tbd ? "" : hhmm(local.slice(11, 16)), bands,
+    title: bands.length && (bands.includes(titleRaw) || bands.join(" / ") === titleRaw) ? "" : titleRaw,
+    venue: venue.name || "", city: venue.city || "", state: venue.state || "",
+    country: venue.country === "US" ? "United States" : (venue.country || ""),
+    url: httpsUrl(ev.url), onSaleStart: /T/.test(ev.announce_date || "") ? ev.announce_date : "",
+    status: dateKey > todayKey() ? "upcoming" : "past",
+  });
+}
+function mapSeatgeekDiscover(ev) {
+  const base = mapSeatgeekEvent(ev);
+  if (!base) return null;
+  const tax = ev.taxonomies?.[0]?.name || "";
+  const segment = tax === "sports" ? "Sports" : tax === "theater" ? "Arts & Theatre" : "Music";
+  return {
+    ...base, genre: "", segment,
+    priceMin: typeof ev.stats?.lowest_price === "number" ? ev.stats.lowest_price : null,
+    priceMax: typeof ev.stats?.highest_price === "number" ? ev.stats.highest_price : null,
+    currency: typeof ev.stats?.lowest_price === "number" ? "USD" : "", ticketStatus: "",
+  };
+}
 const dmyOf = iso => iso ? iso.split("-").reverse().join("-") : "";
 function mapSetlistFmEvent(sl) {
   const [dd, mm, yyyy] = String(sl.eventDate || "").split("-");
@@ -1093,6 +1122,33 @@ async function handleDiscover(request, env, user, url) {
         }
       } catch (e) { /* Songkick is best-effort enrichment; Ticketmaster pool stands */ }
     }
+    // Merge SeatGeek's separate inventory the same way (deduped by fingerprint).
+    if (env.SEATGEEK_CLIENT_ID) {
+      try {
+        const sgTaxonomy = segment === "Sports" ? "sports" : segment === "Arts & Theatre" ? "theater" : segment === "all" ? null : "concert";
+        const sgBase = {
+          client_id: env.SEATGEEK_CLIENT_ID, per_page: "100", sort: "datetime_utc.asc",
+          "datetime_utc.gte": `${from}T00:00:00Z`, "datetime_utc.lte": `${to}T23:59:59Z`,
+        };
+        if (sgTaxonomy) sgBase["taxonomies.name"] = sgTaxonomy;
+        if (latlong) { const [la, lo] = latlong.split(","); sgBase.lat = la; sgBase.lon = lo; sgBase.range = "25mi"; }
+        else if (city) sgBase.q = city;
+        const sgEvents = [];
+        for (let pg = 1; pg <= 2; pg++) {
+          const sgRes = await fetch(`https://api.seatgeek.com/2/events?${new URLSearchParams({ ...sgBase, page: String(pg) })}`).catch(() => null);
+          if (!sgRes?.ok) break;
+          const sj = await sgRes.json().catch(() => ({}));
+          const evs = sj.events || [];
+          sgEvents.push(...evs);
+          if (evs.length < 100) break;
+        }
+        const fp = c => `${c.date}|${normKey(c.venue)}|${(c.bands || []).map(normKey).sort().join("+")}`;
+        const seenFp = new Set(mapped.map(fp));
+        const sgMapped = sgEvents.map(mapSeatgeekDiscover).filter(Boolean)
+          .filter(c => latlong ? true : (city ? normKey(c.city) === normKey(city) : true));
+        for (const c of sgMapped) if (!seenFp.has(fp(c))) { mapped.push(c); seenFp.add(fp(c)); }
+      } catch (e) { /* SeatGeek is best-effort enrichment; Ticketmaster pool stands */ }
+    }
     pool = mapped.filter(c => {
       if (c.status === "cancelled") return false;
       if (segment && segment !== "all" && c.segment && normKey(c.segment) !== normKey(segment)) return false;
@@ -1419,6 +1475,7 @@ const authProviders = env => ({
   emailCode: mailConfigured(env),
   calendar: !!env.FEED_ENCRYPTION_KEY,
   spotify: !!env.SPOTIFY_CLIENT_ID,
+  seatgeek: !!env.SEATGEEK_CLIENT_ID,
 });
 // ---------- Google one-click sign-in (OAuth2 authorization-code flow) ----------
 const OAUTH_COOKIE = "stubs_oauth_state";
@@ -1667,6 +1724,17 @@ async function handleSearch(request, env, user, url, kind) {
     if (to) p.set("max_date", to);
     apiUrl = `https://api.songkick.com/api/3.0/search/events.json?${p}`;
     mapFn = ev => mapSongkickEvent(ev);
+  } else if (kind === "seatgeek") {
+    keyName = "SEATGEEK_CLIENT_ID"; label = "SeatGeek";
+    if (!env.SEATGEEK_CLIENT_ID) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
+    const p = new URLSearchParams({
+      client_id: env.SEATGEEK_CLIENT_ID, q: qText, per_page: String(size), page: "1",
+      sort: "datetime_utc.asc", "taxonomies.name": "concert",
+    });
+    if (from) p.set("datetime_utc.gte", `${from}T00:00:00Z`);
+    if (to) p.set("datetime_utc.lte", `${to}T23:59:59Z`);
+    apiUrl = `https://api.seatgeek.com/2/events?${p}`;
+    mapFn = ev => mapSeatgeekEvent(ev);
   } else {
     keyName = "SETLISTFM_API_KEY"; label = "setlist.fm";
     if (!env.SETLISTFM_API_KEY) return err(request, env, 503, `${label} search isn't configured on the server yet.`);
@@ -1684,6 +1752,7 @@ async function handleSearch(request, env, user, url, kind) {
   const j = await upstream.json().catch(() => ({}));
   const rawList = kind === "ticketmaster" ? (j._embedded?.events || [])
     : kind === "songkick" ? (j.resultsPage?.results?.event || [])
+    : kind === "seatgeek" ? (j.events || [])
     : (j.setlist || []);
   const results = rawList.map(mapFn).filter(c => c && (!c.image || true));
   return respond(request, env, { results, source: kind });
@@ -1803,7 +1872,7 @@ export default {
         return respond(request, env, { feedPath: `/api/feed/${token}.ics` });
       }
 
-      const searchMatch = path.match(/^\/api\/search\/(ticketmaster|songkick|setlistfm)$/);
+      const searchMatch = path.match(/^\/api\/search\/(ticketmaster|songkick|seatgeek|setlistfm)$/);
       if (method === "GET" && searchMatch) return handleSearch(request, env, user, url, searchMatch[1]);
 
       if (path === "/api/concerts" && method === "GET") {
@@ -1895,4 +1964,4 @@ export default {
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, mapSeatgeekEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };

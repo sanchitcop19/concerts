@@ -297,7 +297,7 @@ test("google oauth sign-in and provider flags", async () => {
   const ctx = { waitUntil() {} };
   const bare = { DB: new FakeDB() };
   let res = await worker.fetch(req("/api/auth/providers"), bare, ctx);
-  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false, spotify: false });
+  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false, spotify: false, seatgeek: false });
   res = await worker.fetch(req("/api/auth/google/start"), bare, ctx);
   assert.equal(res.status, 503);
 
@@ -868,7 +868,7 @@ test("notification prefs and new-show digest alerts", async () => {
 
 test("discover coverage: pagination, metro radius, all segments, songkick merge", async () => {
   const ctx = { waitUntil() {} };
-  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SONGKICK_API_KEY: "skkey" };
+  const env = { DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey", SONGKICK_API_KEY: "skkey", SEATGEEK_CLIENT_ID: "sgid" };
   const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
   let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
   const cookie = res.headers.get("Set-Cookie").split(";")[0];
@@ -892,9 +892,20 @@ test("discover coverage: pagination, metro radius, all segments, songkick merge"
     performance: [{ artist: { displayName: band }, billingIndex: 1 }],
   });
   const tmUrls = [];
+  const sgEv = (id, band, date, venue) => ({
+    id, title: band, short_title: band, datetime_local: `${date}T20:00:00`, time_tbd: false,
+    url: `https://seatgeek.com/${id}`, stats: { lowest_price: 30, highest_price: 90 },
+    venue: { name: venue, city: "New York", state: "NY", country: "US" },
+    performers: [{ name: band, primary: true }], taxonomies: [{ name: "concert" }],
+  });
   const realFetch = globalThis.fetch;
   globalThis.fetch = async url => {
     const u = String(url);
+    if (u.includes("api.seatgeek.com")) {
+      const sp = new URL(u).searchParams;
+      const geo = sp.get("lat") ? [sgEv(901, "SG Band", futureKey(13), "SG Hall"), sgEv(902, "Glass Harbor", futureKey(10), "Neptune Theatre")] : [sgEv(901, "SG Band", futureKey(13), "SG Hall")];
+      return { ok: true, status: 200, json: async () => ({ events: geo, meta: { total: geo.length } }) };
+    }
     if (u.includes("search/locations.json")) return { ok: true, status: 200, json: async () => ({ resultsPage: { results: { location: [{ metroArea: { id: 99, displayName: "New York" } }] } } }) };
     if (u.includes("metro_areas/99/calendar.json")) return { ok: true, status: 200, json: async () => ({ resultsPage: { totalEntries: 2, results: { event: [
       skEv(555, "SK Band", "Secret Club", futureKey(13)),
@@ -916,7 +927,14 @@ test("discover coverage: pagination, metro radius, all segments, songkick merge"
     assert.ok(venues.includes("Public Theater"), "page-2 arts venue included when segment=all");
     assert.ok(venues.includes("Blue Note"));
     assert.ok(venues.includes("Secret Club"), "songkick-only venue merged in");
-    assert.equal(venues.filter(v => v === "Neptune Theatre").length, 1, "TM/SK duplicate collapsed");
+    assert.equal(venues.filter(v => v === "Neptune Theatre").length, 1, "TM/SK/SG duplicate collapsed");
+    assert.ok(venues.includes("SG Hall"), "seatgeek-only venue merged in");
+
+    res = await call("/api/search/seatgeek?q=SG%20Band", { cookie });
+    assert.equal(res.status, 200);
+    const sgResults = (await res.json()).results;
+    assert.equal(sgResults[0].source, "seatgeek");
+    assert.deepEqual(sgResults[0].bands, ["SG Band"]);
     assert.equal(body.pagesFetched, 2);
     assert.match(tmUrls[0], /latlong=40\.7128%2C-74\.006/);
     assert.match(tmUrls[0], /radius=25/);
