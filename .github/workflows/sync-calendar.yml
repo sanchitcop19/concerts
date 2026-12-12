@@ -1,6 +1,13 @@
-# Every 10 minutes: read the Concert Archives Google Calendar, merge new shows into
-# data/concerts.csv, commit, and redeploy the site.
-# Needs one repo secret: CALENDAR_ICS_URL = the calendar's "Secret address in iCal format".
+# Every 10 minutes: read the calendar feeds (Concert Archives' calendar and,
+# optionally, your own dedicated "Concerts" calendar), merge ticket-email shows
+# (data/email-shows.json, committed hourly by automation/gmail-to-tickets.gs)
+# into data/concerts.csv, commit, and redeploy the site.
+# Secrets (either calendar or both): CALENDAR_ICS_URL = the Concert Archives
+# calendar's "Secret address in iCal format"; CONCERTS_CALENDAR_ICS_URL = the
+# same kind of secret address for your own Concerts calendar. Warn-only skip
+# of the calendar part if both are absent (ticket-email merge still runs).
+# Optional: SONGKICK_API_KEY + SONGKICK_USERNAME enable scripts/sync_songkick.py
+# (clean no-op when absent).
 name: Sync from calendar
 
 on:
@@ -21,17 +28,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Merge calendar into data/concerts.csv
+      - name: Merge calendar, ticket-email, and Songkick shows into data/concerts.csv
         id: sync
         env:
           CALENDAR_ICS_URL: ${{ secrets.CALENDAR_ICS_URL }}
+          CONCERTS_CALENDAR_ICS_URL: ${{ secrets.CONCERTS_CALENDAR_ICS_URL }}
+          SONGKICK_API_KEY: ${{ secrets.SONGKICK_API_KEY }}
+          SONGKICK_USERNAME: ${{ secrets.SONGKICK_USERNAME }}
         run: |
-          if [ -z "$CALENDAR_ICS_URL" ]; then
-            echo "::warning::CALENDAR_ICS_URL secret is not set yet. Skipping."
-            exit 0
+          if [ -z "$CALENDAR_ICS_URL" ] && [ -z "$CONCERTS_CALENDAR_ICS_URL" ]; then
+            echo "::warning::Neither CALENDAR_ICS_URL nor CONCERTS_CALENDAR_ICS_URL secret is set yet. Skipping calendar feeds."
+          else
+            python3 scripts/sync_calendar.py
           fi
-          python3 scripts/sync_calendar.py
-          # Shows added in the app that are now on Concert Archives too: keep only the Concert Archives copy
+          # No-ops cleanly when data/email-shows.json is absent; never deletes rows.
+          python3 scripts/merge_email_shows.py
+          # No-ops cleanly when SONGKICK_API_KEY/SONGKICK_USERNAME are absent.
+          python3 scripts/sync_songkick.py
+          # Shows added in the app that are now in concerts.csv too: keep only the concerts.csv copy
           python3 scripts/added_shows.py prune data/concerts.csv data/added.json
           # Status flips (Upcoming -> Past) happen once a day at most; real changes come from the calendar.
           if git diff --quiet data/concerts.csv data/added.json; then
@@ -45,7 +59,7 @@ jobs:
           git config user.name "concerts-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/concerts.csv data/added.json
-          git commit -m "Sync shows from Concert Archives calendar"
+          git commit -m "Sync shows from calendars, ticket emails, and Songkick"
           # A show may have been added in the app while this ran
           git pull --rebase && git push
       # Pushes made with GITHUB_TOKEN don't trigger other workflows, so start the deploy explicitly.
