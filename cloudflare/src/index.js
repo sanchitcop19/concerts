@@ -1083,8 +1083,12 @@ async function handleDiscover(request, env, user, url) {
   const to = url.searchParams.get("to") || new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10);
   const cacheKey = "discover:" + await sha256hex(JSON.stringify({ city: city.toLowerCase(), latlong: latlong ? latlong.split(",").map(v => Number(v).toFixed(2)).join(",") : null, q: qText.toLowerCase(), segment, maxPrice, weekendOnly, from, to }));
   let pool = null, pagesFetched = 0;
+  // Discover pools are user-independent (saved/hidden applied per request below),
+  // so the cache is shared across users under a sentinel key — one warming pass
+  // (scripts/populate-events.mjs) benefits everyone.
+  const DISCOVER_CACHE_USER = "__global__";
   if (url.searchParams.get("refresh") !== "1") {
-    const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
+    const hit = await first(env.DB, q.recGet, DISCOVER_CACHE_USER, cacheKey, now());
     if (hit?.payload) {
       try {
         const cached = JSON.parse(hit.payload);
@@ -1116,6 +1120,7 @@ async function handleDiscover(request, env, user, url) {
       pagesFetched++;
       const totalPages = j.page?.totalPages ?? 1;
       if (!evs.length || page + 1 >= totalPages) break;
+      await new Promise(r => setTimeout(r, 350)); // stay under Ticketmaster's 2 req/sec free quota
     }
     let mapped = tmEvents.map(mapDiscoverEvent).filter(Boolean);
     // Merge Songkick's separate inventory (indie venues Ticketmaster may not list),
@@ -1231,7 +1236,7 @@ async function handleDiscover(request, env, user, url) {
       if (weekendOnly) { const dow = new Date(`${c.date}T12:00:00Z`).getUTCDay(); if (dow !== 0 && dow !== 6) return false; }
       return true;
     });
-    await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify({ events: pool, pagesFetched }), now() + 3600_000, now()).catch(() => {});
+    await run(env.DB, q.recPut, DISCOVER_CACHE_USER, cacheKey, JSON.stringify({ events: pool, pagesFetched }), now() + 3600_000, now()).catch(() => {});
   }
   const gCounts = new Map();
   for (const c of pool) if (c.genre) gCounts.set(c.genre, (gCounts.get(c.genre) || 0) + 1);
