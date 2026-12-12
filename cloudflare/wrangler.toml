@@ -28,4 +28,4 @@ enabled = true
 
 # Secrets are set with `wrangler secret put NAME` (never commit them):
 #   TICKETMASTER_API_KEY, SONGKICK_API_KEY, SETLISTFM_API_KEY  (search proxy)
-#   RESEND_API_KEY, MAIL_FROM                                  (password-reset email, optional)
+#   RESEND_API_KEY, MAIL_FROM                                  (sign-in codes + reset email, optional)

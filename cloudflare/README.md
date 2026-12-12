@@ -73,6 +73,8 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 
 | Route | What | Login needed |
 |---|---|---|
+| `POST /api/auth/login-or-signup` | one-form sign-in: logs in existing users, creates the account otherwise | — |
+| `POST /api/auth/email-code/request`, `/verify` | passwordless 6-digit email code (also creates the account on first use) | — |
 | `POST /api/auth/signup`, `/login`, `/logout`, `/reset-request`, `/reset` | accounts & sessions (cookie) | — |
 | `GET /api/auth/me` · `PUT /api/me/profile` · `POST /api/me/feed-token/rotate` | me, public slug, calendar link | yes |
 | `GET/POST /api/concerts`, `POST /api/concerts/import`, `PUT/DELETE /api/concerts/:id` | my concerts (deduped per user) | yes |

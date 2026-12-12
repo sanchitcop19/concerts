@@ -2,13 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, {
   dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent,
-  buildICS, concertsToCsv, hashPassword, verifyPassword,
+  buildICS, concertsToCsv, hashPassword, verifyPassword, generateEmailCode,
 } from "../src/index.js";
 
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = [];
   }
   prepare(sql) {
     const db = this;
@@ -32,6 +32,7 @@ class FakeDB {
     if (s.includes("from users where feed_token")) return this.users.filter(u => u.feed_token === a[0]);
     if (s.includes("from users where public_slug")) return this.users.filter(u => u.public_slug === a[0]);
     if (s.includes("from users where id")) return this.users.filter(u => u.id === a[0]);
+    if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
     if (s.includes("from concerts where user_id") && s.includes("dedupe_key")) return this.concerts.filter(c => c.user_id === a[0] && c.dedupe_key === a[1]);
@@ -58,6 +59,12 @@ class FakeDB {
       this.sessions = this.sessions.filter(x => x.token_hash !== a[0]);
     } else if (s.startsWith("delete from sessions where user_id")) {
       this.sessions = this.sessions.filter(x => x.user_id !== a[0]);
+    } else if (s.startsWith("insert into email_codes")) {
+      const row = { email: a[0], code_hash: a[1], expires_at: a[2], attempts: a[3], created_at: a[4] };
+      const i = this.emailCodes.findIndex(r => r.email.toLowerCase() === a[0].toLowerCase());
+      if (i >= 0) this.emailCodes[i] = row; else this.emailCodes.push(row);
+    } else if (s.startsWith("delete from email_codes")) {
+      this.emailCodes = this.emailCodes.filter(r => r.email.toLowerCase() !== String(a[0]).toLowerCase());
     } else if (s.startsWith("insert into password_resets")) {
       this.resets.push({ token_hash: a[0], user_id: a[1], expires_at: a[2], created_at: a[3] });
     } else if (s.startsWith("delete from password_resets")) {
@@ -159,6 +166,71 @@ test("ICS and CSV export", () => {
   assert.match(csv, /^Start Date,End Date/);
   assert.match(csv, /"Seattle, WA"/);
   assert.match(csv, /Alpha \/ Beta/);
+});
+
+test("unified login-or-signup and email-code sign-in", async () => {
+  for (let i = 0; i < 20; i++) assert.match(generateEmailCode(), /^\d{6}$/);
+  const env = { DB: new FakeDB(), RESEND_API_KEY: "re_test", MAIL_FROM: "Stubs <noreply@example.com>" };
+  const ctx = { waitUntil() {} };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+
+  // one form: first submit creates the account, second logs into it
+  let res = await call("/api/auth/login-or-signup", { method: "POST", body: { email: "carol@example.com", password: "password-123", displayName: "Carol" } });
+  assert.equal(res.status, 201);
+  assert.equal((await res.json()).created, true);
+  res = await call("/api/auth/login-or-signup", { method: "POST", body: { email: "carol@example.com", password: "password-124" } });
+  assert.equal(res.status, 401);
+  res = await call("/api/auth/login-or-signup", { method: "POST", body: { email: "carol@example.com", password: "password-123" } });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).created, false);
+
+  // email codes: capture the outgoing mail, pull the code out of it
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    sent.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  try {
+    res = await call("/api/auth/email-code/request", { method: "POST", body: { email: "bob@example.com" } });
+    assert.equal(res.status, 200);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, "bob@example.com");
+    const code = sent[0].text.match(/\b(\d{6})\b/)[1];
+
+    const wrong = code === "000000" ? "111111" : "000000";
+    res = await call("/api/auth/email-code/verify", { method: "POST", body: { email: "bob@example.com", code: wrong } });
+    assert.equal(res.status, 401);
+
+    res = await call("/api/auth/email-code/verify", { method: "POST", body: { email: "bob@example.com", code } });
+    assert.equal(res.status, 200);
+    const firstLogin = await res.json();
+    assert.equal(firstLogin.created, true); // passwordless sign-up
+    assert.equal(firstLogin.user.email, "bob@example.com");
+
+    // code is single-use
+    res = await call("/api/auth/email-code/verify", { method: "POST", body: { email: "bob@example.com", code } });
+    assert.equal(res.status, 400);
+
+    // a fresh code logs back into the same account
+    res = await call("/api/auth/email-code/request", { method: "POST", body: { email: "bob@example.com" } });
+    assert.equal(res.status, 200);
+    const code2 = sent.at(-1).text.match(/\b(\d{6})\b/)[1];
+    res = await call("/api/auth/email-code/verify", { method: "POST", body: { email: "bob@example.com", code: code2 } });
+    const secondLogin = await res.json();
+    assert.equal(secondLogin.created, false);
+    assert.equal(secondLogin.user.id, firstLogin.user.id);
+  } finally { globalThis.fetch = realFetch; }
+
+  // code-only accounts are told to use codes on the password form
+  res = await call("/api/auth/login-or-signup", { method: "POST", body: { email: "bob@example.com", password: "password-123" } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "use_email_code");
+
+  // no mail provider configured -> clear 503, not a silent failure
+  const bare = { DB: new FakeDB() };
+  res = await worker.fetch(req("/api/auth/email-code/request", { method: "POST", body: { email: "dan@example.com" } }), bare, ctx);
+  assert.equal(res.status, 503);
 });
 
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {

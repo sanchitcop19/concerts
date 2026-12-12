@@ -1,6 +1,10 @@
 // Stubs multi-user API — Cloudflare Worker + D1.
 //
-//   POST /api/auth/signup | login | logout        email/password accounts (PBKDF2 + sessions)
+//   POST /api/auth/signup | login | login-or-signup | logout
+//                                                    email/password accounts (PBKDF2 + sessions);
+//                                                    login-or-signup logs in existing users,
+//                                                    creates the account otherwise (one form)
+//   POST /api/auth/email-code/request | verify     passwordless 6-digit email code sign-in
 //   GET  /api/auth/me
 //   POST /api/auth/reset-request | reset           (email via Resend when configured)
 //   PUT  /api/me/profile                           display name + public profile slug
@@ -234,6 +238,9 @@ const q = {
   insertReset: "INSERT INTO password_resets (token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)",
   resetGet: "SELECT * FROM password_resets WHERE token_hash = ? AND expires_at > ?",
   deleteReset: "DELETE FROM password_resets WHERE token_hash = ?",
+  emailCodeGet: "SELECT * FROM email_codes WHERE email = ?",
+  emailCodePut: "INSERT INTO email_codes (email,code_hash,expires_at,attempts,created_at) VALUES (?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = excluded.attempts, created_at = excluded.created_at",
+  emailCodeDel: "DELETE FROM email_codes WHERE email = ?",
   rateGet: "SELECT count, reset_at FROM rate_limits WHERE key = ?",
   ratePut: "INSERT INTO rate_limits (key,count,reset_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET count = excluded.count, reset_at = excluded.reset_at",
   concertByDedupe: "SELECT * FROM concerts WHERE user_id = ? AND dedupe_key = ?",
@@ -341,6 +348,30 @@ async function requireAuth(request, env) {
 const clientIp = request => request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
 
 // ---------- route handlers ----------
+const generateEmailCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+const emailCodeHash = (email, code) => sha256hex(`${email}:${code}`);
+async function sendEmail(env, { to, subject, text }) {
+  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return false;
+  try {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: env.MAIL_FROM, to, subject, text }),
+    });
+    return r.ok;
+  } catch (e) { return false; }
+}
+async function createPasswordUser(env, { email, password, displayName = "" }) {
+  const { salt, hash } = await hashPassword(password);
+  const t = now();
+  const user = {
+    id: newId(), email, password_hash: hash, password_salt: salt,
+    display_name: String(displayName || "").trim().slice(0, 80), feed_token: randomToken(24),
+    created_at: t, updated_at: t,
+  };
+  await run(env.DB, q.insertUser, user.id, user.email, user.password_hash, user.password_salt, user.display_name, user.feed_token, t, t);
+  return user;
+}
 async function handleSignup(request, env) {
   const body = await readJson(request);
   const email = String(body?.email || "").trim().toLowerCase();
@@ -349,14 +380,7 @@ async function handleSignup(request, env) {
   if (password.length < 8) return err(request, env, 400, "Password needs to be at least 8 characters.");
   if (!(await checkRate(env.DB, `signup:${clientIp(request)}`, 5, 600_000))) return err(request, env, 429, "Too many tries — wait a few minutes.");
   if (await first(env.DB, q.userByEmail, email)) return err(request, env, 409, "An account with that email already exists. Try logging in.");
-  const { salt, hash } = await hashPassword(password);
-  const t = now();
-  const user = {
-    id: newId(), email, password_hash: hash, password_salt: salt,
-    display_name: String(body?.displayName || "").trim().slice(0, 80), feed_token: randomToken(24),
-    created_at: t, updated_at: t,
-  };
-  await run(env.DB, q.insertUser, user.id, user.email, user.password_hash, user.password_salt, user.display_name, user.feed_token, t, t);
+  const user = await createPasswordUser(env, { email, password, displayName: body?.displayName });
   const cookie = await createSession(request, env, user.id);
   return respond(request, env, { user: publicUser(user) }, 201, { "Set-Cookie": cookie });
 }
@@ -371,6 +395,66 @@ async function handleLogin(request, env) {
   const cookie = await createSession(request, env, user.id);
   return respond(request, env, { user: publicUser(user) }, 200, { "Set-Cookie": cookie });
 }
+// One form for everybody: log in when the account exists, create it otherwise.
+async function handleLoginOrSignup(request, env) {
+  const body = await readJson(request);
+  const email = String(body?.email || "").trim().toLowerCase();
+  const password = String(body?.password || "");
+  if (!isValidEmail(email)) return err(request, env, 400, "Enter a valid email address.");
+  if (password.length < 8) return err(request, env, 400, "Password needs to be at least 8 characters.");
+  if (!(await checkRate(env.DB, `login-or-signup:${email}|${clientIp(request)}`, 10, 600_000))) return err(request, env, 429, "Too many tries — wait a few minutes.");
+  const existing = await first(env.DB, q.userByEmail, email);
+  if (existing) {
+    if (!existing.password_hash) {
+      return respond(request, env, { error: "This account signs in with email codes — use “Email me a sign-in code” below.", code: "use_email_code" }, 409);
+    }
+    const ok = await verifyPassword(password, existing.password_salt, existing.password_hash);
+    if (!ok) return err(request, env, 401, "That password isn’t right for this account.");
+    const cookie = await createSession(request, env, existing.id);
+    return respond(request, env, { user: publicUser(existing), created: false }, 200, { "Set-Cookie": cookie });
+  }
+  const user = await createPasswordUser(env, { email, password, displayName: body?.displayName });
+  const cookie = await createSession(request, env, user.id);
+  return respond(request, env, { user: publicUser(user), created: true }, 201, { "Set-Cookie": cookie });
+}
+// Passwordless sign-in: a 6-digit code emailed to the user (new accounts are
+// created on first verification, so the same flow covers sign-up and login).
+async function handleEmailCodeRequest(request, env) {
+  const body = await readJson(request);
+  const email = String(body?.email || "").trim().toLowerCase();
+  if (!isValidEmail(email)) return err(request, env, 400, "Enter a valid email address first.");
+  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return err(request, env, 503, "Email sign-in isn’t set up on the server yet (no mail provider configured).");
+  if (!(await checkRate(env.DB, `emailcode:${email}`, 3, 3600_000))) return err(request, env, 429, "Too many codes requested — wait a bit and try again.");
+  const code = generateEmailCode();
+  await run(env.DB, q.emailCodePut, email, await emailCodeHash(email, code), now() + 600_000, 0, now());
+  const sent = await sendEmail(env, {
+    to: email, subject: "Your Stubs sign-in code",
+    text: `Your Stubs sign-in code is ${code}.\n\nIt expires in 10 minutes. If you didn't ask for this, ignore this email — nobody can sign in without the code.`,
+  });
+  if (!sent) return err(request, env, 502, "Couldn’t send that email — try again in a bit.");
+  return respond(request, env, { ok: true, message: "Code sent — check your inbox (and spam folder)." });
+}
+async function handleEmailCodeVerify(request, env) {
+  const body = await readJson(request);
+  const email = String(body?.email || "").trim().toLowerCase();
+  const code = String(body?.code || "").replace(/\D/g, "");
+  if (!isValidEmail(email) || !/^\d{6}$/.test(code)) return err(request, env, 400, "Enter your email and the 6-digit code.");
+  const row = await first(env.DB, q.emailCodeGet, email);
+  if (!row || row.expires_at <= now()) return err(request, env, 400, "That code is invalid or expired. Request a new one.");
+  if (row.attempts >= 5) {
+    await run(env.DB, q.emailCodeDel, email);
+    return err(request, env, 400, "Too many wrong tries — request a new code.");
+  }
+  if ((await emailCodeHash(email, code)) !== row.code_hash) {
+    await run(env.DB, q.emailCodePut, email, row.code_hash, row.expires_at, row.attempts + 1, row.created_at);
+    return err(request, env, 401, "That code isn’t right.");
+  }
+  await run(env.DB, q.emailCodeDel, email);
+  const existing = await first(env.DB, q.userByEmail, email);
+  const user = existing || (await getOrCreateAccessUser(env, email));
+  const cookie = await createSession(request, env, user.id);
+  return respond(request, env, { user: publicUser(user), created: !existing }, 200, { "Set-Cookie": cookie });
+}
 async function handleResetRequest(request, env) {
   const body = await readJson(request);
   const email = String(body?.email || "").trim().toLowerCase();
@@ -379,17 +463,11 @@ async function handleResetRequest(request, env) {
   if (user) {
     const token = randomToken(32);
     await run(env.DB, q.insertReset, await sha256hex(token), user.id, now() + 3600_000, now());
-    if (env.RESEND_API_KEY && env.MAIL_FROM) {
-      const base = (env.APP_BASE_URL || new URL(request.url).origin).replace(/\/$/, "");
-      await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: env.MAIL_FROM, to: email, subject: "Reset your Stubs password",
-          text: `Reset your password (link valid for 1 hour):\n\n${base}/#reset=${token}\n\nIf you didn't ask for this, ignore this email.`,
-        }),
-      }).catch(() => {});
-    }
+    const base = (env.APP_BASE_URL || new URL(request.url).origin).replace(/\/$/, "");
+    await sendEmail(env, {
+      to: email, subject: "Reset your Stubs password",
+      text: `Reset your password (link valid for 1 hour):\n\n${base}/#reset=${token}\n\nIf you didn't ask for this, ignore this email.`,
+    });
   }
   return respond(request, env, { ok: true, message: "If an account with that email exists, a reset link is on its way." });
 }
@@ -495,6 +573,9 @@ export default {
       // auth
       if (method === "POST" && path === "/api/auth/signup") return handleSignup(request, env);
       if (method === "POST" && path === "/api/auth/login") return handleLogin(request, env);
+      if (method === "POST" && path === "/api/auth/login-or-signup") return handleLoginOrSignup(request, env);
+      if (method === "POST" && path === "/api/auth/email-code/request") return handleEmailCodeRequest(request, env);
+      if (method === "POST" && path === "/api/auth/email-code/verify") return handleEmailCodeVerify(request, env);
       if (method === "POST" && path === "/api/auth/logout") {
         const token = cookieToken(request);
         if (token) await run(env.DB, q.deleteSession, await sha256hex(token));
@@ -606,4 +687,4 @@ export default {
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode };

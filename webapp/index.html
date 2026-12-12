@@ -58,19 +58,26 @@
   <!-- Logged out -->
   <div id="authView">
     <div class="card">
-      <div class="row" role="tablist" aria-label="Log in or sign up">
-        <button id="tabLogin" class="seg-on" type="button">Log in</button>
-        <button id="tabSignup" type="button">Sign up</button>
-      </div>
-      <form id="authForm" class="grid" style="margin-top:14px">
-        <label class="fld" id="nameFld" style="display:none">Name<input id="aName" autocomplete="name"></label>
+      <form id="authForm" class="grid">
+        <label class="fld">Name (only for new accounts)<input id="aName" autocomplete="name"></label>
         <label class="fld">Email<input id="aEmail" type="email" required autocomplete="email"></label>
         <label class="fld">Password<input id="aPw" type="password" required autocomplete="current-password"></label>
       </form>
+      <p class="sub">One form for everyone: new here, continuing creates your account; already have one, it logs you in.</p>
       <p class="msg" id="authMsg"></p>
       <div class="row">
-        <button id="authGo" class="primary" type="button">Log in</button>
+        <button id="authGo" class="primary" type="button">Continue</button>
         <button id="forgotBtn" type="button">Forgot password?</button>
+      </div>
+      <div style="border-top:1px solid var(--line);margin-top:18px;padding-top:14px">
+        <h2 style="margin:0 0 4px">No password? Email sign-in instead</h2>
+        <p class="sub" style="margin:0 0 10px">We’ll email you a 6-digit code — it also works for creating an account.</p>
+        <div class="row">
+          <input id="codeInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" style="width:160px" aria-label="6-digit code">
+          <button id="codeSend" type="button">Email me a code</button>
+          <button id="codeVerify" class="primary" type="button" disabled>Verify &amp; sign in</button>
+        </div>
+        <p class="msg" id="codeMsg"></p>
       </div>
     </div>
     <div class="card hidden" id="resetCard">
@@ -192,27 +199,38 @@ const fmtDate = k => { const d = new Date(k + "T12:00"); return isNaN(d) ? k : `
 
 let ME = null, CONCERTS = [], SHOWN = 80, PK = { src: "ticketmaster", results: [], picked: -1 };
 
-// ---------- auth ----------
-let authMode = "login";
-function setAuthMode(m) {
-  authMode = m;
-  $("tabLogin").classList.toggle("seg-on", m === "login");
-  $("tabSignup").classList.toggle("seg-on", m === "signup");
-  $("nameFld").style.display = m === "signup" ? "" : "none";
-  $("authGo").textContent = m === "signup" ? "Create account" : "Log in";
-  $("aPw").autocomplete = m === "signup" ? "new-password" : "current-password";
-  $("authMsg").textContent = "";
-}
-$("tabLogin").onclick = () => setAuthMode("login");
-$("tabSignup").onclick = () => setAuthMode("signup");
+// ---------- auth (one form: logs in existing users, creates accounts otherwise) ----------
 $("authGo").onclick = async () => {
-  $("authMsg").textContent = "…";
-  const body = { email: $("aEmail").value.trim(), password: $("aPw").value };
-  if (authMode === "signup") body.displayName = $("aName").value.trim();
-  const r = await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body });
-  if (!r.ok) { $("authMsg").textContent = r.data.error || "Something went wrong."; return; }
+  $("authMsg").textContent = "…"; $("authMsg").className = "msg";
+  const r = await api("/api/auth/login-or-signup", {
+    method: "POST",
+    body: { email: $("aEmail").value.trim(), password: $("aPw").value, displayName: $("aName").value.trim() },
+  });
+  if (!r.ok) {
+    $("authMsg").textContent = r.data.error || "Something went wrong.";
+    if (r.data.code === "use_email_code") $("codeSend").focus();
+    return;
+  }
   await enterApp();
 };
+$("codeSend").onclick = async () => {
+  const email = $("aEmail").value.trim();
+  if (!email) { $("codeMsg").textContent = "Type your email above first."; $("codeMsg").className = "msg"; return; }
+  $("codeMsg").textContent = "Sending…"; $("codeMsg").className = "msg";
+  const r = await api("/api/auth/email-code/request", { method: "POST", body: { email } });
+  $("codeMsg").textContent = r.data.message || r.data.error || "Something went wrong.";
+  $("codeMsg").className = r.ok ? "msg ok" : "msg";
+  if (r.ok) { $("codeVerify").disabled = false; $("codeInput").focus(); }
+};
+$("codeVerify").onclick = async () => {
+  const email = $("aEmail").value.trim();
+  const code = $("codeInput").value.replace(/\D/g, "");
+  if (!email || code.length !== 6) { $("codeMsg").textContent = "Enter your email and the 6-digit code."; $("codeMsg").className = "msg"; return; }
+  const r = await api("/api/auth/email-code/verify", { method: "POST", body: { email, code } });
+  if (!r.ok) { $("codeMsg").textContent = r.data.error || "That code didn’t work."; $("codeMsg").className = "msg"; return; }
+  await enterApp();
+};
+$("codeInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("codeVerify").click(); } });
 $("authForm").addEventListener("submit", e => { e.preventDefault(); $("authGo").click(); });
 $("forgotBtn").onclick = async () => {
   const email = $("aEmail").value.trim();
