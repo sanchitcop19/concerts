@@ -269,6 +269,9 @@ const q = {
   decGetAll: "SELECT * FROM show_decisions WHERE user_id = ? ORDER BY updated_at DESC",
   decPut: "INSERT INTO show_decisions (user_id,identity_key,decision,snapshot,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,identity_key) DO UPDATE SET decision = excluded.decision, snapshot = excluded.snapshot, updated_at = excluded.updated_at",
   decDel: "DELETE FROM show_decisions WHERE user_id = ? AND identity_key = ?",
+  decGoingUsers: "SELECT DISTINCT user_id FROM show_decisions WHERE decision = 'going'",
+  remGet: "SELECT sent_at FROM reminders_sent WHERE user_id = ? AND identity_key = ? AND show_date = ?",
+  remPut: "INSERT INTO reminders_sent (user_id,identity_key,show_date,sent_at) VALUES (?,?,?,?)",
   setlistGet: "SELECT * FROM setlist_playlists WHERE user_id = ? AND concert_id = ?",
   setlistPut: "INSERT INTO setlist_playlists (user_id,concert_id,spotify_playlist_id,playlist_url,song_count,created_at) VALUES (?,?,?,?,?,?)",
   spotDel: "DELETE FROM spotify_tokens WHERE user_id = ?",
@@ -477,6 +480,62 @@ async function fetchCalendarText(feedUrl) {
   if (!text.includes("BEGIN:VCALENDAR")) throw new Error("that link didn’t return a calendar");
   return text;
 }
+// Scored resolution: does this live event (Ticketmaster/setlist.fm) match the calendar entry?
+function scoreMatch(cand, hit) {
+  if (!hit || hit.date !== cand.date) return 0;
+  let s = 0;
+  const hv = normKey(hit.venue), cv = normKey(cand.venue);
+  if (hv && cv) s += hv === cv ? 40 : (hv.includes(cv) || cv.includes(hv)) ? 25 : 0;
+  let bandScore = 0;
+  for (const hb of hit.bands || []) for (const cb of cand.bands || []) {
+    const a = normKey(hb), b = normKey(cb);
+    if (!a || !b) continue;
+    if (a === b) bandScore = Math.max(bandScore, 25);
+    else if (a.includes(b) || b.includes(a)) bandScore = Math.max(bandScore, 12);
+  }
+  s += bandScore;
+  if (cand.city && hit.city && normKey(cand.city) === normKey(hit.city)) s += 10;
+  return s;
+}
+async function resolveCalendarCandidate(env, cand) {
+  const firstBand = cand.bands?.[0] || cand.title;
+  if (!firstBand) return null;
+  const bestOf = hits => {
+    let best = null, bestScore = 0;
+    for (const h of hits) { const sc = scoreMatch(cand, h); if (sc > bestScore) { best = h; bestScore = sc; } }
+    return bestScore >= 55 ? best : null;
+  };
+  if (cand.date >= todayKey() && env.TICKETMASTER_API_KEY) {
+    const d = new Date(`${cand.date}T12:00:00Z`).getTime();
+    const p = new URLSearchParams({
+      apikey: env.TICKETMASTER_API_KEY, keyword: firstBand, size: "10", sort: "date,asc",
+      startDateTime: `${new Date(d - 864e5).toISOString().slice(0, 10)}T00:00:00Z`,
+      endDateTime: `${new Date(d + 864e5).toISOString().slice(0, 10)}T23:59:59Z`,
+    });
+    const r = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+    if (!r?.ok) return null;
+    const j = await r.json().catch(() => ({}));
+    return bestOf((j._embedded?.events || []).map(mapTicketmasterEvent).filter(Boolean));
+  }
+  if (cand.date < todayKey() && env.SETLISTFM_API_KEY) {
+    const p = new URLSearchParams({ artistName: firstBand, date: dmyOf(cand.date) });
+    const r = await fetch(`https://api.setlist.fm/rest/1.0/search/setlists?${p}`, {
+      headers: { "x-api-key": env.SETLISTFM_API_KEY, Accept: "application/json" },
+    }).catch(() => null);
+    if (!r?.ok) return null;
+    const j = await r.json().catch(() => ({}));
+    return bestOf((j.setlist || []).map(mapSetlistFmEvent).filter(Boolean));
+  }
+  return null;
+}
+const enrichCandidate = (cand, hit) => ({
+  ...cand,
+  url: cand.url || hit.url || "", title: cand.title || hit.title || "",
+  venue: cand.venue || hit.venue || "", city: cand.city || hit.city || "",
+  state: cand.state || hit.state || "", country: cand.country || hit.country || "",
+  place: cand.place || hit.place || "",
+  startTime: cand.startTime || hit.startTime || "", doorsTime: cand.doorsTime || hit.doorsTime || "",
+});
 async function syncCalendarConnection(env, conn) {
   const feedUrl = await decryptText(env, conn.feed_url_encrypted);
   if (!feedUrl) throw new Error("calendar link could not be decrypted (check FEED_ENCRYPTION_KEY)");
@@ -491,8 +550,8 @@ async function syncCalendarConnection(env, conn) {
   existing.forEach(indexRow);
   const matchedIds = new Set();
   const feedKeys = new Set();
-  let added = 0, updated = 0, skipped = 0;
-  for (const cand of candidates) {
+  let added = 0, updated = 0, skipped = 0, resolved = 0, resolvedTried = 0;
+  for (let cand of candidates) {
     feedKeys.add(cand.source === "concertarchives" ? `u:${cand.url.toLowerCase()}` : `x:${cand.externalId}`);
     let row = (cand.source === "concertarchives" && cand.url && byUrl.get(cand.url.replace(/\/$/, "").toLowerCase())) || null;
     if (!row && cand.externalId) row = byExt.get(`${cand.source}:${cand.externalId}`) || null;
@@ -501,6 +560,17 @@ async function syncCalendarConnection(env, conn) {
       row = existing.find(r => !matchedIds.has(r.id) && r.date === cand.date && normKey(r.venue) === normKey(cand.venue)
         && !(r.source === "calendar" && r.externalId && cand.source === "calendar" && cand.externalId !== r.externalId)
         && want.some(w => (r.bands || []).some(b => { const h = normKey(b); return w && h && (w === h || w.includes(h) || h.includes(w)); }))) || null;
+    }
+    if (!row && cand.status !== "cancelled" && resolvedTried < 10) {
+      // No local match: try to resolve against the live event catalogs (capped per run).
+      resolvedTried++;
+      const hit = await resolveCalendarCandidate(env, cand).catch(() => null);
+      if (hit) {
+        const byResolved = hit.externalId ? byExt.get(`${hit.source}:${hit.externalId}`) : null;
+        cand = enrichCandidate(cand, hit);
+        if (byResolved && !matchedIds.has(byResolved.id)) row = byResolved;
+        else if (!byResolved) resolved++;
+      }
     }
     if (!row) {
       if (cand.status === "cancelled") { skipped++; continue; }
@@ -522,7 +592,7 @@ async function syncCalendarConnection(env, conn) {
     (r.source === "calendar" && r.externalId && !feedKeys.has(`x:${r.externalId}`)) ||
     (r.source === "concertarchives" && r.url && !feedKeys.has(`u:${r.url.replace(/\/$/, "").toLowerCase()}`))));
   let removed = 0;
-  const counts = { added, updated, skipped, removed: 0, total: candidates.length };
+  const counts = { added, updated, skipped, removed: 0, total: candidates.length, resolved };
   if (gone.length > 10) {
     counts.note = `${gone.length} shows missing from feed — deletions skipped (guard)`;
   } else {
@@ -913,7 +983,14 @@ async function handleDiscover(request, env, user, url) {
   if (!env.TICKETMASTER_API_KEY) return err(request, env, 503, "Browse isn’t configured on the server yet (TICKETMASTER_API_KEY missing).");
   if (!(await checkRate(env.DB, `discover:${user.id}`, 30, 60_000))) return err(request, env, 429, "Browsing is rate-limited — wait a moment.");
   const taste = await computeTaste(env.DB, user.id);
-  const city = (url.searchParams.get("city") || taste.cities[0] || "").trim();
+  let latlong = null;
+  const latRaw = url.searchParams.get("lat"), longRaw = url.searchParams.get("long");
+  if (latRaw || longRaw) {
+    const la = parseFloat(latRaw), lo = parseFloat(longRaw);
+    if (!Number.isFinite(la) || !Number.isFinite(lo) || la < -90 || la > 90 || lo < -180 || lo > 180) return err(request, env, 400, "Invalid coordinates.");
+    latlong = `${la},${lo}`;
+  }
+  const city = latlong ? "" : (url.searchParams.get("city") || taste.cities[0] || "").trim();
   const qText = (url.searchParams.get("q") || "").trim();
   const genre = (url.searchParams.get("genre") || "").trim();
   const segment = (url.searchParams.get("segment") || "Music").trim();
@@ -923,7 +1000,7 @@ async function handleDiscover(request, env, user, url) {
   const sort = url.searchParams.get("sort") || "date";
   const from = url.searchParams.get("from") || todayKey();
   const to = url.searchParams.get("to") || new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10);
-  const cacheKey = "discover:" + await sha256hex(JSON.stringify({ city: city.toLowerCase(), q: qText.toLowerCase(), segment, maxPrice, weekendOnly, from, to }));
+  const cacheKey = "discover:" + await sha256hex(JSON.stringify({ city: city.toLowerCase(), latlong: latlong ? latlong.split(",").map(v => Number(v).toFixed(2)).join(",") : null, q: qText.toLowerCase(), segment, maxPrice, weekendOnly, from, to }));
   let pool = null;
   if (url.searchParams.get("refresh") !== "1") {
     const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
@@ -934,7 +1011,8 @@ async function handleDiscover(request, env, user, url) {
       apikey: env.TICKETMASTER_API_KEY, size: "100", page: "0", sort: "date,asc",
       startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
     });
-    if (city) p.set("city", city);
+    if (latlong) p.set("latlong", latlong);
+    else if (city) p.set("city", city);
     if (qText) p.set("keyword", qText);
     if (segment && segment !== "all") p.set("classificationName", segment);
     const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
@@ -976,6 +1054,28 @@ async function handleDiscover(request, env, user, url) {
   const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
   return respond(request, env, { shows: results.slice(offset, offset + limit), total, genres, city: city || null, configured: { ticketmaster: true } });
+}
+async function sendGoingReminders(env) {
+  const tomorrow = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+  const rows = await all(env.DB, q.decGoingUsers);
+  for (const { user_id } of rows) {
+    const user = await first(env.DB, q.userById, user_id);
+    if (!user?.email) continue;
+    const decisions = await loadDecisions(env.DB, user_id);
+    for (const [identity, d] of decisions) {
+      if (d.decision !== "going") continue;
+      const snap = d.snapshot || {};
+      if (snap.date !== tomorrow) continue;
+      if (await first(env.DB, q.remGet, user_id, identity, tomorrow)) continue;
+      const bands = (snap.bands || []).join(" / ") || snap.title || "Concert";
+      const when = [snap.doorsTime ? `Doors ${snap.doorsTime}` : "", snap.startTime && snap.startTime !== snap.doorsTime ? `Show ${snap.startTime}` : ""].filter(Boolean).join(" · ");
+      const sent = await sendEmail(env, {
+        to: user.email, subject: `Tomorrow: ${bands}${snap.venue ? ` @ ${snap.venue}` : ""}`,
+        text: `Tomorrow (${snap.date}): ${bands}${snap.venue ? ` @ ${snap.venue}` : ""}${snap.place ? ` — ${snap.place}` : ""}${when ? `\n${when}` : ""}${snap.url ? `\n${snap.url}` : ""}\n\n— Stubs`,
+      });
+      if (sent) await run(env.DB, q.remPut, user_id, identity, tomorrow, now()).catch(() => {});
+    }
+  }
 }
 async function handleListDecisions(request, env, user) {
   const m = await loadDecisions(env.DB, user.id);
@@ -1470,20 +1570,24 @@ export default {
     }
   },
 
-  // Hourly Cron Trigger: sync every connected calendar feed.
+  // Hourly Cron Trigger: sync connected calendar feeds + day-before Going reminders.
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
-      if (!(await encryptionKey(env))) return;
-      const conns = await all(env.DB, q.calAllEnabled).catch(() => []);
-      for (const conn of conns) {
-        try { await syncCalendarConnection(env, conn); }
-        catch (e) {
-          console.error("calendar sync failed", conn.id, e);
-          await run(env.DB, q.calUpdSync, now(), `sync failed: ${String(e.message || e).slice(0, 120)}`, conn.last_counts || "{}", now(), conn.id).catch(() => {});
+      if (await encryptionKey(env)) {
+        const conns = await all(env.DB, q.calAllEnabled).catch(() => []);
+        for (const conn of conns) {
+          try { await syncCalendarConnection(env, conn); }
+          catch (e) {
+            console.error("calendar sync failed", conn.id, e);
+            await run(env.DB, q.calUpdSync, now(), `sync failed: ${String(e.message || e).slice(0, 120)}`, conn.last_counts || "{}", now(), conn.id).catch(() => {});
+          }
         }
+      }
+      if (env.RESEND_API_KEY && env.MAIL_FROM) {
+        await sendGoingReminders(env).catch(e => console.error("reminders failed", e));
       }
     })());
   },
 };
 
-export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack };
+export { dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent, buildICS, concertsToCsv, hashPassword, verifyPassword, isValidEmail, doorsFromText, generateEmailCode, songsFromSetlist, pickSpotifyTrack, scoreMatch };

@@ -90,5 +90,5 @@ Cloudflare's free tiers (Workers requests, D1 size, Pages bandwidth) cover a sma
 | `GET /api/spotify/connect`, `/callback`, `/status`; `DELETE /api/spotify` | link Spotify (top artists → recommendations), tokens encrypted | yes |
 | `GET /api/recommendations?refresh=1` | taste profile (concert history + Spotify) + scored upcoming shows near your cities, 6h cached | yes |
 | `POST /api/concerts/:id/setlist-playlist` | build (once, then reuse) a private Spotify playlist from that show’s setlist.fm setlist; needs the user’s Spotify connection + `SETLISTFM_API_KEY` | yes |
-| `GET /api/discover?city=&q=&genre=&segment=&maxPrice=&weekend=&sort=&from=&to=` | browse upcoming shows: filters, genre facets, sorts (date/name/venue/city/genre/price) | yes |
+| `GET /api/discover?city=&lat=&long=&q=&genre=&segment=&maxPrice=&weekend=&sort=&from=&to=` | browse upcoming shows: filters, genre facets, sorts (date/name/venue/city/genre/price); lat/long = near-me | yes |
 | `GET/PUT /api/decisions` | interested / going / hidden decisions per show (hidden steers Discover + Recommendations) | yes |

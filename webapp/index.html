@@ -121,7 +121,10 @@
         </select></label>
         <label class="fld">Max price (optional)<input id="dcMaxPrice" type="number" min="0" placeholder="Any"></label>
       </div>
-      <label class="row" style="margin-top:10px"><input id="dcWeekend" type="checkbox" style="width:auto"> Weekends only</label>
+      <div class="row" style="margin-top:10px">
+        <label class="row"><input id="dcWeekend" type="checkbox" style="width:auto"> Weekends only</label>
+        <label class="row"><input id="dcNear" type="checkbox" style="width:auto"> Near me (my location)</label>
+      </div>
       <div class="row" style="margin-top:10px">
         <button id="dcGo" class="primary" type="button">Browse shows</button>
         <span id="dcMeta" class="sub"></span>
@@ -193,7 +196,7 @@
 
     <div class="card">
       <h2 style="margin-top:0">My picks</h2>
-      <p class="sub">Shows you marked Interested or Going while browsing. Going also adds the show to your concerts and calendar.</p>
+      <p class="sub">Shows you marked Interested or Going while browsing. Going also adds the show to your concerts and calendar. Once mail is set up, we’ll email you the day before a Going show.</p>
       <div id="picksList"></div>
       <div id="hiddenBox"></div>
     </div>
@@ -644,6 +647,16 @@ $("recRefresh").onclick = () => loadRecommendations(true);
 // ---------- decisions (Interested / Going / Hide) + Discover browsing + My picks ----------
 let TASTE_CITIES = [];
 let DC = { shows: [], total: 0, offset: 0, loading: false };
+let NEAR_POS = null;
+async function ensureNearPos() {
+  if (NEAR_POS) return NEAR_POS;
+  if (!navigator.geolocation) return null;
+  try {
+    const pos = await new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, { timeout: 8000 }));
+    NEAR_POS = { lat: pos.coords.latitude, long: pos.coords.longitude };
+    return NEAR_POS;
+  } catch (e) { return null; }
+}
 async function applyDecision(cand, btn) {
   const target = btn.dataset.dec;
   const chosen = cand.decision === target ? null : target;
@@ -695,14 +708,20 @@ async function loadDiscover(reset) {
   if (DC.loading) return;
   DC.loading = true;
   if (reset) { DC.offset = 0; DC.shows = []; }
-  const city = $("dcCity").value.trim() || TASTE_CITIES[0] || "";
+  let near = null;
+  if ($("dcNear").checked) {
+    near = await ensureNearPos();
+    if (!near) { DC.loading = false; $("dcMsg").textContent = "Couldn’t get your location — allow location access, or type a city instead."; return; }
+  }
+  const city = near ? "" : ($("dcCity").value.trim() || TASTE_CITIES[0] || "");
   if (city && !$("dcCity").value.trim()) $("dcCity").value = city;
   const days = +$("dcWhen").value || 90;
   const p = new URLSearchParams({
     from: localKey(new Date()), to: localKey(new Date(Date.now() + days * 864e5)),
     limit: "30", offset: String(DC.offset), segment: $("dcSegment").value, sort: $("dcSort").value,
   });
-  if (city) p.set("city", city);
+  if (near) { p.set("lat", String(near.lat)); p.set("long", String(near.long)); }
+  else if (city) p.set("city", city);
   if ($("dcQ").value.trim()) p.set("q", $("dcQ").value.trim());
   if ($("dcGenre").value) p.set("genre", $("dcGenre").value);
   if ($("dcMaxPrice").value) p.set("maxPrice", $("dcMaxPrice").value);
@@ -720,12 +739,12 @@ async function loadDiscover(reset) {
     `<div class="concert">${showCardHtml(c, decisionButtons(c, `data-dc="${i}"`))}${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}</div>`).join("")
     || `<p class="sub">No upcoming shows match those filters${city ? ` near ${esc(city)}` : ""} — try a wider date range or another city.</p>`;
   $("dcList").querySelectorAll("[data-dec]").forEach(b => b.onclick = () => applyDecision(DC.shows[+b.dataset.dc], b));
-  $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}`;
+  $("dcMeta").textContent = `${DC.total} upcoming show${DC.total === 1 ? "" : "s"}${near ? " near you" : r.data.city ? ` near ${r.data.city}` : ""} · showing ${DC.shows.length}`;
   $("dcMore").classList.toggle("hidden", DC.shows.length >= DC.total);
 }
 $("dcGo").onclick = () => loadDiscover(true);
 $("dcMore").onclick = () => loadDiscover(false);
-for (const id of ["dcWhen", "dcSegment", "dcGenre", "dcSort", "dcWeekend"]) $(id).onchange = () => loadDiscover(true);
+for (const id of ["dcWhen", "dcSegment", "dcGenre", "dcSort", "dcWeekend", "dcNear"]) $(id).onchange = () => loadDiscover(true);
 $("dcCity").onchange = () => loadDiscover(true);
 $("dcMaxPrice").onchange = () => loadDiscover(true);
 $("dcQ").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); loadDiscover(true); } });

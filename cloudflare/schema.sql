@@ -33,6 +33,15 @@ CREATE TABLE IF NOT EXISTS password_resets (
   created_at INTEGER NOT NULL
 );
 
+-- Day-before reminder dedupe (one email per user+show+date).
+CREATE TABLE IF NOT EXISTS reminders_sent (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  identity_key TEXT NOT NULL,
+  show_date TEXT NOT NULL,
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, identity_key, show_date)
+);
+
 -- One active email sign-in code per email (hashed, 10-minute expiry, max 5 tries).
 CREATE TABLE IF NOT EXISTS email_codes (
   email TEXT PRIMARY KEY COLLATE NOCASE,

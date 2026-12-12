@@ -2,13 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, {
   dedupeKey, normalizeCandidate, mapTicketmasterEvent, mapSongkickEvent, mapSetlistFmEvent,
-  buildICS, concertsToCsv, hashPassword, verifyPassword, generateEmailCode,
+  buildICS, concertsToCsv, hashPassword, verifyPassword, generateEmailCode, scoreMatch,
 } from "../src/index.js";
 
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = []; this.setlists = []; this.decisions = []; this.reminders = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,7 +35,9 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from show_decisions where decision")) return [...new Map(this.decisions.filter(r => r.decision === "going").map(r => [r.user_id, { user_id: r.user_id }])).values()];
     if (s.includes("from show_decisions")) return this.decisions.filter(r => r.user_id === a[0]);
+    if (s.includes("from reminders_sent")) return this.reminders.filter(r => r.user_id === a[0] && r.identity_key === a[1] && r.show_date === a[2]);
     if (s.includes("from setlist_playlists")) return this.setlists.filter(r => r.user_id === a[0] && r.concert_id === a[1]);
     if (s.includes("from spotify_tokens")) return this.spotify.filter(r => r.user_id === a[0]);
     if (s.includes("from recommendations_cache")) return this.recCache.filter(r => r.user_id === a[0] && r.cache_key === a[1] && r.expires_at > a[2]);
@@ -97,6 +99,8 @@ class FakeDB {
       if (i >= 0) this.decisions[i] = { ...this.decisions[i], ...row, created_at: this.decisions[i].created_at }; else this.decisions.push(row);
     } else if (s.startsWith("delete from show_decisions")) {
       this.decisions = this.decisions.filter(r => !(r.user_id === a[0] && r.identity_key === a[1]));
+    } else if (s.startsWith("insert into reminders_sent")) {
+      this.reminders.push({ user_id: a[0], identity_key: a[1], show_date: a[2], sent_at: a[3] });
     } else if (s.startsWith("insert into setlist_playlists")) {
       const keys = ["user_id", "concert_id", "spotify_playlist_id", "playlist_url", "song_count", "created_at"];
       this.setlists.push(Object.fromEntries(keys.map((k, i) => [k, a[i]])));
@@ -615,10 +619,11 @@ test("discover filters/sorts and decisions (interested/going/hidden)", async () 
   const evRock = tmEv("tm-rock", "Glass Harbor", nextDow(6, 0), "Seattle", "Rock", 80);
   const evPop = tmEv("tm-pop", "Pop Star", nextDow(1, 0), "Seattle", "Pop", 40);
   const evJazz = tmEv("tm-jazz", "Jazz Cat", nextDow(6, 1), "Portland", "Jazz", 120);
-  let tmCalls = 0;
+  let tmCalls = 0, lastTmUrl = "";
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => {
+  globalThis.fetch = async url => {
     tmCalls++;
+    lastTmUrl = String(url);
     return { ok: true, status: 200, json: async () => ({ _embedded: { events: [evRock, evPop, evJazz] } }) };
   };
   try {
@@ -676,6 +681,97 @@ test("discover filters/sorts and decisions (interested/going/hidden)", async () 
     const decisions = (await res.json()).decisions;
     assert.deepEqual(decisions.map(d => [d.identityKey, d.decision]), [["ticketmaster:tm-rock", "interested"]]);
     assert.equal(decisions[0].snapshot.bands[0], "Glass Harbor");
+
+    // near-me coordinates replace the city parameter upstream
+    res = await call("/api/discover?lat=47.61&long=-122.33", { cookie });
+    assert.equal(res.status, 200);
+    assert.match(lastTmUrl, /latlong=47\.61%2C-122\.33/);
+    assert.ok(!lastTmUrl.includes("city="));
+    res = await call("/api/discover?lat=999&long=0", { cookie });
+    assert.equal(res.status, 400);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("calendar resolution enriches unmatched events via ticketmaster scoring", async () => {
+  const cand = { date: "2026-01-01", bands: ["Resolve Band"], venue: "Neptune Theatre", city: "Seattle" };
+  assert.equal(scoreMatch(cand, { ...cand }), 75);
+  assert.equal(scoreMatch(cand, { ...cand, venue: "Other Hall" }), 35);
+  assert.equal(scoreMatch(cand, { ...cand, date: "2026-01-02" }), 0);
+
+  const ctx = { waitUntil() {} };
+  const keyB64 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  const env = { DB: new FakeDB(), FEED_ENCRYPTION_KEY: keyB64, TICKETMASTER_API_KEY: "tmkey" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  const ics = ["BEGIN:VCALENDAR", "VERSION:2.0",
+    "BEGIN:VEVENT", "UID:res1@google.com", `DTSTART;VALUE=DATE:${futureKey(15).replaceAll("-", "")}`,
+    "SUMMARY:Resolve Band @ Neptune Theatre", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.includes("calendar.example.com")) return { ok: true, status: 200, text: async () => ics };
+    if (u.includes("app.ticketmaster.com")) return { ok: true, status: 200, json: async () => ({ _embedded: { events: [{
+      id: "tm-res", name: "Resolve Band", url: "https://www.ticketmaster.com/resolve/event/tm-res",
+      dates: { start: { localDate: futureKey(15), localTime: "21:00:00" }, doorsTimes: { localTime: "19:30:00" }, status: { code: "onsale" } },
+      _embedded: {
+        venues: [{ name: "Neptune Theatre", city: { name: "Seattle" }, state: { name: "Washington" }, country: { name: "United States" } }],
+        attractions: [{ name: "Resolve Band" }],
+      },
+    }] } }) };
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    res = await call("/api/calendar", { method: "PUT", cookie, body: { url: "https://calendar.example.com/basic.ics" } });
+    assert.equal(res.status, 200);
+    res = await call("/api/calendar/sync", { method: "POST", cookie });
+    const counts = (await res.json()).counts;
+    assert.equal(counts.resolved, 1);
+    assert.equal(counts.added, 1);
+    res = await call("/api/concerts", { cookie });
+    const concert = (await res.json()).concerts[0];
+    assert.equal(concert.source, "calendar"); // UID identity kept for future syncs/deletions
+    assert.equal(concert.externalId, "res1@google.com");
+    assert.equal(concert.startTime, "21:00");
+    assert.equal(concert.doorsTime, "19:30");
+    assert.equal(concert.url, "https://www.ticketmaster.com/resolve/event/tm-res");
+    assert.equal(concert.place, "Seattle, Washington");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("day-before reminders for going shows are deduped", async () => {
+  const ctx = { waitUntil() {} };
+  const env = { DB: new FakeDB(), RESEND_API_KEY: "re_x", MAIL_FROM: "Stubs <noreply@example.com>" };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+  res = await call("/api/decisions", {
+    method: "PUT", cookie,
+    body: { candidate: { date: futureKey(1), bands: ["Tomorrow Band"], venue: "Big Hall", city: "Seattle", startTime: "20:00", doorsTime: "19:00", source: "ticketmaster", externalId: "tm-tom" }, decision: "going" },
+  });
+  assert.equal(res.status, 200);
+
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    assert.match(String(url), /api\.resend\.com/);
+    sent.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  try {
+    const runCron = async () => {
+      const c = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      await worker.scheduled({}, env, c);
+      await Promise.all(c.promises);
+    };
+    await runCron();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, "hank@example.com");
+    assert.match(sent[0].subject, /Tomorrow Band/);
+    assert.match(sent[0].text, /Big Hall/);
+    assert.match(sent[0].text, /Doors 19:00/);
+    await runCron();
+    assert.equal(sent.length, 1); // deduped by reminders_sent
   } finally { globalThis.fetch = realFetch; }
 });
 
