@@ -26,13 +26,14 @@ Every avenue below lands in `data/concerts.csv` automatically (the "Sync from ca
 | Your dedicated "Concerts" calendar (`CONCERTS_CALENDAR_ICS_URL`) | `calendar` | Event UID; title must look like "Bands @ Venue" or link to ticketmaster/songkick/setlist.fm/concertarchives/bandsintown | Deleting the calendar event deletes the row |
 | Ticket emails (Gmail → `data/email-shows.json`) | sender: `ticketmaster`, `axs`, `seatgeek`, `dice`, `eventbrite`, `bandsintown` | Order reference, else event id/hash from the event URL | **Never** deleted by absence; deduped against existing rows by URL, then artist + date + venue |
 | Songkick attendance (`SONGKICK_API_KEY` + `SONGKICK_USERNAME`) | `songkick` | Songkick event id | **Never** deleted by absence; deduped like ticket emails |
+| **Add show** in the app (`data/added.json`) | `ticketmaster`/`setlistfm` from the origin event (`tm:`/`sl:` ids), empty if typed in by hand | App-local id (the deploy merge's `ID` column) | Pruned from `added.json` once the show lands in `concerts.csv` itself |
 | Manual upload / spreadsheet import | *(empty)* | — | **Never** deleted by any sync |
 
 Safety: calendar deletions only apply to sources that appeared in a successfully fetched feed, and a run that would remove more than 10 shows in total changes nothing (`--force` overrides). A cancelled calendar event marks the show Cancelled.
 
 ### Ticket emails (Gmail → GitHub)
 
-`automation/gmail-to-tickets.gs` is a Google Apps Script that runs in **your own Google account**, checks Gmail hourly for Ticketmaster/AXS/SeatGeek/DICE/Eventbrite order confirmations and Bandsintown "you're going" reminders, and commits only the structured show facts (artist, date/time, venue, city, event URL, order reference) to `data/email-shows.json`. Email bodies, prices paid, and payment details are never stored. `scripts/merge_email_shows.py` then merges that file into `data/concerts.csv`.
+`automation/gmail-to-tickets.gs` is a Google Apps Script that runs in **your own Google account**, checks Gmail hourly for Ticketmaster/AXS/SeatGeek/DICE/Eventbrite order confirmations and Bandsintown "you're going" reminders, and commits only the structured show facts (artist, date/time, venue, city, event URL, order reference) to `data/email-shows.json`. Email bodies, prices paid, and payment details are never stored. `scripts/merge_email_shows.py` then merges that file into `data/concerts.csv`. The sync workflow runs calendar → ticket-email → Songkick → `added_shows.py prune`, and the email/Songkick merges also dedupe against app-added shows in `data/added.json` (skipping entries that duplicate one), so no avenue double-counts a show.
 
 One-time setup (~5 minutes), as its **own** Apps Script project so its trigger doesn't clash with `automation/gmail-to-github.gs`:
 1. Go to https://script.google.com → New project, paste in `automation/gmail-to-tickets.gs`.

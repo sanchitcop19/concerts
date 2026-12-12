@@ -23,6 +23,13 @@ Dedupe, in order:
   3. Fuzzy artist + date + venue — same Start Date, a band in common
      (normalized containment, as in sync_calendar), and a venue that matches
      (or, when either venue is missing, an exact band match).
+  4. App-added shows (data/added.json, loaded by main() from the CSV's
+     directory): an entry matching one by URL or fuzzy artist+date+venue is
+     skipped — the app-added copy stays canonical (it still deploys via
+     added_shows.merge, and the sync workflow's prune step removes it only
+     once the show lands in concerts.csv itself). Merge order in the
+     workflow is calendar -> email/Songkick -> prune, so csv-level dedupe
+     plus this check means no show is ever double-counted.
 Bands and Source of a matched row are kept unless the row is owned by the
 entry's own source (then a corrected title from that sender wins).
 
@@ -110,9 +117,36 @@ def _fuzzy(existing, entry, matched_sources):
     return None
 
 
-def merge_entries(existing, raw_entries, today=None, default_source=None):
+def added_show_rows(added_path):
+    """data/added.json (app-added shows) -> minimal pseudo-rows for dedupe
+    matching only. Missing/invalid file -> no rows (never blocks the merge)."""
+    try:
+        with open(added_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = []
+    for s in (data.get("shows") or []) if isinstance(data, dict) else []:
+        if not isinstance(s, dict):
+            continue
+        d = parse_entry_date(s.get("date") or "")
+        bands = " / ".join(b for b in (s.get("bands") or []) if b) or (s.get("title") or "")
+        if d is None or not str(bands).strip():
+            continue
+        rows.append({
+            "Start Date": d.strftime("%m/%d/%Y"),
+            "Bands Seen": str(bands),
+            "Concert Name": s.get("title") or "",
+            "Venue": s.get("venue") or "",
+            "URL": s.get("url") or "",
+        })
+    return rows
+
+
+def merge_entries(existing, raw_entries, today=None, default_source=None, added_rows=None):
     """Merge normalized entries into existing CSV rows (in place).
-    Returns (added, updated, skipped). Never removes a row."""
+    Returns (added, updated, skipped). Never removes a row. Entries matching
+    an added_rows (app-added) show are counted as skipped, not duplicated."""
     today = today or datetime.now(cal.HOME_TZ).date()
     cal.normalize_rows(existing)
     entries, skipped = [], 0
@@ -128,6 +162,8 @@ def merge_entries(existing, raw_entries, today=None, default_source=None):
     by_ext = {(cal.row_source(r), r["External ID"]): r for r in existing
               if r.get("External ID") and cal.row_source(r)}
     by_url = {r["URL"]: r for r in existing if r.get("URL")}
+    added_rows = added_rows or []
+    added_by_url = {r["URL"]: r for r in added_rows if r.get("URL")}
     matched_sources = {}
 
     def mark(row, source):
@@ -140,6 +176,10 @@ def merge_entries(existing, raw_entries, today=None, default_source=None):
             row = by_url.get(e["url"])
         if row is None:
             row = _fuzzy(existing, e, matched_sources)
+        if row is None and added_rows:
+            if (e["url"] and e["url"] in added_by_url) or _fuzzy(added_rows, e, {}):
+                skipped += 1  # already represented by an app-added show
+                continue
         if row is None:
             row = {h: "" for h in HEADERS}
             row.update({
@@ -188,10 +228,11 @@ def merge_entries(existing, raw_entries, today=None, default_source=None):
     return added, updated, skipped
 
 
-def merge_email_shows(existing, raw_entries, today=None):
+def merge_email_shows(existing, raw_entries, today=None, added_rows=None):
     """Ticket-email entries: per-sender Source comes from the entry itself,
     falling back to ticket-email when a sender is missing."""
-    return merge_entries(existing, raw_entries, today=today, default_source="ticket-email")
+    return merge_entries(existing, raw_entries, today=today,
+                         default_source="ticket-email", added_rows=added_rows)
 
 
 def render_csv(rows):
@@ -232,7 +273,9 @@ def main(argv=None):
         print(f"email-shows: {json_path} not present, skipping")
         return 0
     existing = cal.read_existing(csv_path)
-    added, updated, skipped = merge_email_shows(existing, entries)
+    added_path = _arg(args, "--added") or os.path.join(os.path.dirname(os.path.abspath(csv_path)), "added.json")
+    added, updated, skipped = merge_email_shows(existing, entries,
+                                                added_rows=added_show_rows(added_path))
     print(f"email shows: {len(entries)} entries · added {added} · updated {updated} · "
           f"skipped {skipped} · total {len(existing)}")
     if "--dry-run" in args:

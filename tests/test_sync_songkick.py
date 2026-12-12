@@ -157,6 +157,15 @@ class MergeSongkick(unittest.TestCase):
         self.assertEqual(existing[0]["Start Time"], "20:00")
         self.assertEqual(existing[0]["Source"], "")  # CA row keeps its identity
 
+    def test_entry_matching_app_added_show_skipped(self):
+        existing = []
+        added_rows = [{"Start Date": "12/20/2026", "Bands Seen": "Glass Harbor",
+                       "Concert Name": "", "Venue": "The Fillmore", "URL": ""}]
+        added, updated, skipped = s.merge_songkick(
+            existing, [s.entry_from_event(sk_event())], today=TODAY, added_rows=added_rows)
+        self.assertEqual((added, updated, skipped), (0, 0, 1))
+        self.assertEqual(existing, [])
+
     def test_never_deletes_by_absence(self):
         existing = [exrow(Source="songkick", **{"External ID": "12345"})]
         added, updated, skipped = s.merge_songkick(existing, [], today=TODAY)
@@ -205,6 +214,19 @@ class MainCli(unittest.TestCase):
             rows = list(csv.DictReader(f))
         self.assertEqual(len(rows), 1)  # fuzzy-matched seeded row
         self.assertEqual(rows[0]["Start Time"], "20:00")
+
+    def test_entry_matching_sibling_added_json_skipped(self):
+        import json as _json
+        entries = [s.entry_from_event(sk_event(artist="App Band", venue="App Hall"))]
+        with open(os.path.join(self.tmp.name, "added.json"), "w", encoding="utf-8") as f:
+            _json.dump({"shows": [{"id": "a-1", "date": "2026-12-20", "bands": ["App Band"],
+                                   "venue": "App Hall"}]}, f)
+        with mock.patch.dict(os.environ, {"SONGKICK_API_KEY": "k", "SONGKICK_USERNAME": "u"}), \
+                mock.patch.object(s, "fetch_entries", return_value=entries), \
+                redirect_stdout(StringIO()):
+            self.assertEqual(s.main(["--csv", self.csv_path]), 0)
+        with open(self.csv_path, newline="", encoding="utf-8") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 1)  # seeded row only
 
     def test_fetch_failure_returns_2_and_leaves_csv(self):
         before = self.read_text()

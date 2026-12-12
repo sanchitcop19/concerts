@@ -157,6 +157,54 @@ class MergeEmailShows(unittest.TestCase):
             self.assertIn(h, existing[0])
 
 
+class AddedShowsDedupe(unittest.TestCase):
+    def added_pseudo(self, **overrides):
+        row = {"Start Date": "12/20/2026", "Bands Seen": "Glass Harbor / Nightjar",
+               "Concert Name": "", "Venue": "The Fillmore", "URL": "https://example.org/added-copy"}
+        row.update(overrides)
+        return row
+
+    def test_entry_matching_app_added_show_is_skipped(self):
+        existing = []
+        added, updated, skipped = m.merge_email_shows(
+            existing, [entry(url="")], today=TODAY, added_rows=[self.added_pseudo()])
+        self.assertEqual((added, updated, skipped), (0, 0, 1))
+        self.assertEqual(existing, [])
+
+    def test_url_match_against_app_added_show_is_skipped(self):
+        existing = []
+        e = entry(url="https://example.org/added-copy")
+        _, _, skipped = m.merge_email_shows(existing, [e], today=TODAY,
+                                            added_rows=[self.added_pseudo()])
+        self.assertEqual((len(existing), skipped), (0, 1))
+
+    def test_nonmatching_entry_still_added(self):
+        existing = []
+        added, _, skipped = m.merge_email_shows(
+            existing, [entry(date="2026-12-21", url="")], today=TODAY,
+            added_rows=[self.added_pseudo()])
+        self.assertEqual((added, skipped, len(existing)), (1, 0, 1))
+
+    def test_added_show_rows_loader_tolerates_problems(self):
+        with tempfile.TemporaryDirectory() as d:
+            missing = os.path.join(d, "added.json")
+            self.assertEqual(m.added_show_rows(missing), [])
+            with open(missing, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertEqual(m.added_show_rows(missing), [])
+            with open(missing, "w", encoding="utf-8") as f:
+                json.dump({"shows": [
+                    {"id": "a-1", "date": "2026-12-20", "bands": ["Glass Harbor"],
+                     "venue": "The Fillmore", "url": "https://x/1"},
+                    {"id": "a-2", "date": "garbage", "bands": ["Nope"]},
+                    {"id": "a-3", "date": "2027-01-01", "title": "Title Only", "venue": "Hall"},
+                ]}, f)
+            rows = m.added_show_rows(missing)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["Start Date"], "12/20/2026")
+        self.assertEqual(rows[1]["Bands Seen"], "Title Only")
+
+
 class MainCli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -202,6 +250,20 @@ class MainCli(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         with open(self.csv_path, encoding="utf-8") as f:
             self.assertEqual(f.read(), after_first)
+
+    def test_entry_matching_sibling_added_json_is_skipped(self):
+        # Brand-new band/venue not in the CSV, but already added in the app:
+        # main() loads the sibling added.json and skips creating a duplicate.
+        new_entry = entry(artist="App Added Band", venue="App Hall", url="", date="2026-12-22")
+        with open(self.json_path, "w", encoding="utf-8") as f:
+            json.dump([new_entry], f)
+        with open(os.path.join(self.tmp.name, "added.json"), "w", encoding="utf-8") as f:
+            json.dump({"shows": [{"id": "a-1", "date": "2026-12-22", "bands": ["App Added Band"],
+                                  "venue": "App Hall"}]}, f)
+        self.assertEqual(self.run_main(), 0)
+        with open(self.csv_path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 1)  # only the seeded row; no duplicate created
 
     def test_dry_run_writes_nothing(self):
         with open(self.json_path, "w", encoding="utf-8") as f:

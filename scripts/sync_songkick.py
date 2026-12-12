@@ -161,8 +161,9 @@ def fetch_entries(username, api_key, get_page=None):
     return entries
 
 
-def merge_songkick(existing, entries, today=None):
-    return email_merge.merge_entries(existing, entries, today=today, default_source="songkick")
+def merge_songkick(existing, entries, today=None, added_rows=None):
+    return email_merge.merge_entries(existing, entries, today=today,
+                                     default_source="songkick", added_rows=added_rows)
 
 
 def _arg(args, flag):
@@ -183,7 +184,9 @@ def main(argv=None):
         print(f"songkick: {e}", file=sys.stderr)
         return 2
     existing = cal.read_existing(csv_path)
-    added, updated, skipped = merge_songkick(existing, entries)
+    added_path = _arg(args, "--added") or os.path.join(os.path.dirname(os.path.abspath(csv_path)), "added.json")
+    added, updated, skipped = merge_songkick(existing, entries,
+                                             added_rows=email_merge.added_show_rows(added_path))
     print(f"songkick: {len(entries)} entries · added {added} · updated {updated} · "
           f"skipped {skipped} · total {len(existing)}")
     if "--dry-run" in args:
