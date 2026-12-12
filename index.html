@@ -78,6 +78,20 @@ a{color:inherit}
   border-radius:14px;padding:12px 16px;min-width:120px}
 .chip b{display:block;font-size:26px;font-weight:700;letter-spacing:-.02em;line-height:1.1}
 .chip span{font-size:12px;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.08em}
+/* Years tab: the hero's summary bits live in this dark card below the graph instead (JS moves them). */
+.year-summary{position:relative;overflow:hidden;isolation:isolate;color:#fff;background:#0b0a10;border-radius:18px;padding:26px 20px;margin-top:16px}
+.year-summary::before{content:"";position:absolute;inset:-40% -10% auto -10%;height:140%;z-index:-1;
+  background:radial-gradient(40% 50% at 18% 30%,rgba(124,92,255,.55),transparent 70%),
+             radial-gradient(35% 45% at 82% 20%,rgba(255,77,141,.42),transparent 70%),
+             radial-gradient(45% 55% at 60% 90%,rgba(255,163,72,.22),transparent 70%);
+  filter:blur(10px)}
+.year-summary::after{content:"";position:absolute;inset:0;z-index:-1;opacity:.18;
+  background-image:radial-gradient(rgba(255,255,255,.5) 1px,transparent 1px);background-size:22px 22px;
+  mask-image:linear-gradient(to bottom,#000,transparent 85%)}
+.year-summary h1{margin:10px 0 0;font-weight:800;line-height:.86;letter-spacing:-.045em;font-size:clamp(88px,19vw,200px)}
+.year-summary h1 small{display:block;font-size:clamp(20px,3.6vw,34px);letter-spacing:-.02em;font-weight:700;margin-top:10px;color:rgba(255,255,255,.88)}
+.year-summary .range{margin-top:10px;color:rgba(255,255,255,.6);font-size:14px}
+.year-summary .chips{margin-top:22px}
 .next-up{margin-top:32px}
 .next-count{letter-spacing:.04em;text-transform:none;font-weight:500;color:rgba(255,255,255,.5);margin-left:6px}
 /* Sideways only: if this row could scroll vertically, iOS would grab vertical swipes here and drag the tickets out of view. */
@@ -126,6 +140,10 @@ body.view-stats:not(.detail) .bar,body.view-stats:not(.detail) #nextUp,body.view
 body.view-stats:not(.detail) #heatDow{grid-template-columns:minmax(0,1fr)}
 body.view-stats:not(.detail) #facts{margin-top:0}
 body.view-years:not(.detail) #nextUp,body.view-years:not(.detail) .search,body.view-years:not(.detail) #listSec,body.view-years:not(.detail) .pill[data-y=""]{display:none!important}
+/* Years tab layout (selector moved above the hero by JS): bar first, then the graph card,
+   then #yearSummary, then the rest of #dash. The hero poster is hidden here because its
+   summary bits were relocated into #yearSummary; it comes back untouched on detail pages. */
+body.view-years:not(.detail) .hero{display:none!important}
 body.view-shows:not(.detail) #dash,body.view-shows:not(.detail) #nextUp,body.view-shows:not(.detail) #chips,body.view-shows:not(.detail) .years{display:none!important}
 body.view-shows:not(.detail) .search{flex:1 1 100%}
 body.view-shows:not(.detail) .list-head{margin-top:8px}
@@ -266,7 +284,7 @@ a.date:hover .d{color:var(--accent-ink)}
 .badge.up{background:var(--accent);color:#fff}
 .more{display:block;margin:20px auto 0;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:10px 20px;font:600 14px Inter,sans-serif;cursor:pointer}
 .more:hover{border-color:var(--accent)}
-@media (max-width:600px){.chips{display:grid;grid-template-columns:repeat(var(--n,2),minmax(0,1fr))}.chips[style*="--n: 2"] .chip:last-child:nth-child(odd){grid-column:1/-1}.chip{min-width:0;padding:12px 14px}.bar .wrap{flex-wrap:wrap}.years{flex-basis:100%;order:2}.search{flex:1 1 100%}.show{grid-template-columns:48px minmax(0,1fr) auto}.badge-wrap .badge{display:none}.cols{height:180px}.col .v{font-size:10px}.col .x{font-size:10px}}
+@media (max-width:600px){.chips{display:grid;grid-template-columns:repeat(var(--n,2),minmax(0,1fr))}.chips[style*="--n: 2"] .chip:last-child:nth-child(odd){grid-column:1/-1}.chip{min-width:0;padding:12px 14px}.bar .wrap{flex-wrap:wrap}.years{flex-basis:100%;order:2}.search{flex:1 1 100%}.show{grid-template-columns:48px minmax(0,1fr) auto}.badge-wrap .badge{display:none}.cols{height:180px}.col .v{font-size:10px}.col .x{font-size:10px}body:not(.detail):not(.view-years) #chips{min-height:252px}}
 
 /* Tooltip */
 #tip{position:fixed;z-index:50;pointer-events:none;background:var(--ink);color:var(--bg);padding:8px 10px;border-radius:10px;font-size:12px;line-height:1.35;max-width:240px;opacity:0;transform:translateY(4px);transition:opacity .12s,transform .12s;box-shadow:0 8px 24px rgba(0,0,0,.2)}
@@ -401,6 +419,9 @@ mark{background:color-mix(in srgb,var(--accent) 22%,transparent);color:inherit;b
     <p class="hint">Tap a year to see that year in review.</p>
     <div class="cols" id="yearCols"></div>
   </section>
+
+  <!-- Years tab only: JS moves the hero summary (big number + stat chips) in here, below the graph. -->
+  <section id="yearSummary" class="year-summary" hidden></section>
 
   <section class="facts" id="facts"></section>
 
@@ -618,6 +639,23 @@ const TICKET_SVG='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" st
 // Which app tab this page is (?view=home|stats|years|shows). Empty on the normal website.
 const VIEW=(new URLSearchParams(location.search).get("view")||"").toLowerCase();
 if(VIEW) document.body.classList.add("view-"+VIEW);
+// Years tab: pin the year selector at the very top (above the hero), so it can never move
+// when the selected year's summary changes height. The summary bits move below the graph
+// (see placeHeroBits); artist/venue/show pages keep the normal hero at the top.
+if(VIEW==="years") document.body.insertBefore(document.querySelector(".bar"),document.querySelector(".hero"));
+function placeHeroBits(r){
+  const summary=$("yearSummary");
+  if(VIEW!=="years"){summary.hidden=true;return}
+  const inSummary=!r;
+  const heroWrap=document.querySelector(".hero .wrap"), actions=$("heroActions");
+  const bits=[$("back"),$("eyebrow"),document.querySelector("h1.display"),$("heroRange"),$("chips")];
+  for(const b of bits){
+    if(!b) continue;
+    if(inSummary) summary.appendChild(b);
+    else heroWrap.insertBefore(b,actions);
+  }
+  summary.hidden=!inSummary;
+}
 // On the Years tab a year is always selected, so tapping it again doesn't fall back to "all time".
 const setYear=y=>{YEAR=YEAR===y&&VIEW!=="years"?"":y;SHOWN=40;render()};
 const setQuery=q=>{Q=q;$("q").value=q;SHOWN=40;render();$("list").scrollIntoView({behavior:"smooth",block:"start"})};
@@ -652,6 +690,7 @@ function render(){
   $("noUpcoming").hidden=true;
   document.body.classList.toggle("detail",!!r);
   document.body.classList.toggle("show-page",!!r&&r.kind==="show");
+  placeHeroBits(r);
   $("dash").hidden=!!r; $("detail").hidden=!r; $("back").hidden=!r;
   if(r&&r.kind==="show"){
     const c=ALL.find(x=>x.id===r.name);
