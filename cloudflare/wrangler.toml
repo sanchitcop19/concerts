@@ -8,7 +8,7 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "stubs"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "7335697e-671b-4943-9bc7-bd403883124d"
 
 # Plain config (not secrets). Override per-deployment in .dev.vars / dashboard.
 [vars]
@@ -18,7 +18,7 @@ APP_BASE_URL = ""
 # Comma-separated browser origins allowed to call this API with credentials.
 # Leave empty for same-origin only (recommended: serve the app and /api/* from
 # one domain via Workers Routes, see README). For local dev add your dev origin.
-ALLOWED_ORIGINS = ""
+ALLOWED_ORIGINS = "https://stubs-concerts-sanchit.pages.dev"
 # Set to "1" ONLY when this Worker route is protected by Cloudflare Access, so
 # the Cf-Access-Authenticated-User-Email header can be trusted to auto-login.
 CF_ACCESS_ENABLED = "0"
