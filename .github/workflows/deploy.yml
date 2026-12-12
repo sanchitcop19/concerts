@@ -39,9 +39,6 @@ jobs:
             python3 scripts/lookup_times.py "$RUNNER_TEMP/all.csv" _site/data/times.json
             # Small summary for the iPhone home screen widget
             python3 scripts/build_widget_json.py "$RUNNER_TEMP/all.csv" _site/data/widget.json _site/data/times.json
-            # Subscribable calendar feed of upcoming shows (doors/start times + reminders),
-            # from the same merged CSV so app-added shows are included too.
-            python3 scripts/build_calendar_ics.py "$RUNNER_TEMP/all.csv" _site/data/concerts.ics _site/data/times.json
           fi
         env:
           # Either secret name works
