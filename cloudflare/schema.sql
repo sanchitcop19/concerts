@@ -57,6 +57,30 @@ CREATE TABLE IF NOT EXISTS calendar_connections (
   updated_at INTEGER NOT NULL
 );
 
+-- Spotify connection per user (tokens AES-GCM encrypted like calendar links).
+CREATE TABLE IF NOT EXISTS spotify_tokens (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  spotify_user_id TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  access_token_enc TEXT NOT NULL,
+  refresh_token_enc TEXT NOT NULL DEFAULT '',
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  top_artists TEXT NOT NULL DEFAULT '[]',
+  top_genres TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+
+-- 6-hour cache of each user's recommendation payload (seeds+cities keyed),
+-- so we don't burn Ticketmaster quota on every page load.
+CREATE TABLE IF NOT EXISTS recommendations_cache (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  cache_key TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, cache_key)
+);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

@@ -8,7 +8,7 @@ import worker, {
 // ---------- in-memory fake D1 (dispatches on the SQL the worker sends) ----------
 class FakeDB {
   constructor() {
-    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = [];
+    this.users = []; this.sessions = []; this.resets = []; this.rates = new Map(); this.concerts = []; this.emailCodes = []; this.calendars = []; this.spotify = []; this.recCache = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,6 +35,8 @@ class FakeDB {
     if (s.includes("from email_codes")) return this.emailCodes.filter(r => r.email.toLowerCase() === String(a[0]).toLowerCase());
     if (s.includes("from password_resets")) return this.resets.filter(r => r.token_hash === a[0] && r.expires_at > a[1]);
     if (s.includes("from rate_limits")) { const r = this.rates.get(a[0]); return r ? [{ ...r }] : []; }
+    if (s.includes("from spotify_tokens")) return this.spotify.filter(r => r.user_id === a[0]);
+    if (s.includes("from recommendations_cache")) return this.recCache.filter(r => r.user_id === a[0] && r.cache_key === a[1] && r.expires_at > a[2]);
     if (s.includes("from calendar_connections where enabled")) return this.calendars.filter(c => c.enabled === 1);
     if (s.includes("from calendar_connections")) return this.calendars.filter(c => c.user_id === a[0]);
     if (s.includes("from concerts where user_id") && s.includes("dedupe_key")) return this.concerts.filter(c => c.user_id === a[0] && c.dedupe_key === a[1]);
@@ -76,6 +78,17 @@ class FakeDB {
       this.resets = this.resets.filter(x => x.token_hash !== a[0]);
     } else if (s.startsWith("insert into rate_limits")) {
       this.rates.set(a[0], { key: a[0], count: a[1], reset_at: a[2] });
+    } else if (s.startsWith("insert into spotify_tokens")) {
+      const keys = ["user_id", "spotify_user_id", "display_name", "access_token_enc", "refresh_token_enc", "expires_at", "top_artists", "top_genres", "updated_at"];
+      const row = Object.fromEntries(keys.map((k, i) => [k, a[i]]));
+      const i = this.spotify.findIndex(r => r.user_id === a[0]);
+      if (i >= 0) this.spotify[i] = row; else this.spotify.push(row);
+    } else if (s.startsWith("delete from spotify_tokens")) {
+      this.spotify = this.spotify.filter(r => r.user_id !== a[0]);
+    } else if (s.startsWith("insert into recommendations_cache")) {
+      const row = { user_id: a[0], cache_key: a[1], payload: a[2], expires_at: a[3], created_at: a[4] };
+      const i = this.recCache.findIndex(r => r.user_id === a[0] && r.cache_key === a[1]);
+      if (i >= 0) this.recCache[i] = row; else this.recCache.push(row);
     } else if (s.startsWith("insert into calendar_connections")) {
       const row = { id: a[0], user_id: a[1], label: a[2], feed_url_encrypted: a[3], enabled: 1, last_synced_at: null, last_status: "", last_counts: "{}", created_at: a[4], updated_at: a[5] };
       const i = this.calendars.findIndex(c => c.user_id === a[1]);
@@ -250,7 +263,7 @@ test("google oauth sign-in and provider flags", async () => {
   const ctx = { waitUntil() {} };
   const bare = { DB: new FakeDB() };
   let res = await worker.fetch(req("/api/auth/providers"), bare, ctx);
-  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false });
+  assert.deepEqual(await res.json(), { password: true, google: false, emailCode: false, calendar: false, spotify: false });
   res = await worker.fetch(req("/api/auth/google/start"), bare, ctx);
   assert.equal(res.status, 503);
 
@@ -351,6 +364,120 @@ test("calendar connect, sync, scheduled cron, deletions", async () => {
     res = await call("/api/calendar", { cookie });
     assert.equal((await res.json()).connected, false);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("spotify connect and ranked recommendations", async () => {
+  const ctx = { waitUntil() {} };
+  const keyB64 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  const env = {
+    DB: new FakeDB(), TICKETMASTER_API_KEY: "tmkey",
+    SPOTIFY_CLIENT_ID: "cid", SPOTIFY_CLIENT_SECRET: "csec", FEED_ENCRYPTION_KEY: keyB64,
+  };
+  const call = (path, opts) => worker.fetch(req(path, opts), env, ctx);
+  let res = await call("/api/auth/signup", { method: "POST", body: { email: "hank@example.com", password: "password-123" } });
+  const cookie = res.headers.get("Set-Cookie").split(";")[0];
+
+  // taste history: Glass Harbor x2, Nightjar x1, all Seattle; plus one TM-saved show
+  for (const c of [
+    { date: "2024-01-10", bands: ["Glass Harbor"], venue: "Hall A", city: "Seattle" },
+    { date: "2024-06-10", bands: ["Glass Harbor"], venue: "Hall B", city: "Seattle" },
+    { date: "2024-03-01", bands: ["Nightjar"], venue: "Hall A", city: "Seattle" },
+    { date: futureKey(12), bands: ["Nightjar"], venue: "Saved Hall", city: "Seattle", source: "ticketmaster", externalId: "tm-saved" },
+  ]) {
+    res = await call("/api/concerts", { method: "POST", cookie, body: c });
+    assert.equal(res.status, 201);
+  }
+
+  const tmEv = (id, name, date, city) => ({
+    id, name, url: `https://www.ticketmaster.com/${id}`,
+    dates: { start: { localDate: date, localTime: "20:00:00" }, status: { code: "onsale" } },
+    classifications: [{ segment: { name: "Music" } }],
+    _embedded: {
+      venues: [{ name: "Neptune Theatre", city: { name: city }, state: { name: "Washington" }, country: { name: "United States" } }],
+      attractions: [{ name }],
+    },
+  });
+  let tmCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.includes("accounts.spotify.com/api/token")) return { ok: true, status: 200, json: async () => ({ access_token: "access1", refresh_token: "refresh1", expires_in: 3600 }) };
+    if (u.includes("api.spotify.com/v1/me/top/artists")) return { ok: true, status: 200, json: async () => ({ items: [
+      { id: "sp1", name: "Spotify Band", genres: ["indie rock", "rock"] },
+      { id: "sp2", name: "Glass Harbor", genres: ["rock"] },
+    ] }) };
+    if (u.includes("api.spotify.com/v1/me")) return { ok: true, status: 200, json: async () => ({ id: "user1", display_name: "Hank Listener" }) };
+    if (u.includes("app.ticketmaster.com")) {
+      tmCalls++;
+      const kw = new URL(u).searchParams.get("keyword");
+      const events = kw === "Glass Harbor"
+        ? [tmEv("tm-glass-sea", "Glass Harbor", futureKey(10), "Seattle"), tmEv("tm-glass-away", "Glass Harbor", futureKey(11), "Portland")]
+        : kw === "Spotify Band"
+          ? [tmEv("tm-spot", "Spotify Band", futureKey(9), "Seattle"), tmEv("tm-glass-sea", "Glass Harbor", futureKey(10), "Seattle")]
+          : kw === "Nightjar" ? [tmEv("tm-saved", "Nightjar", futureKey(12), "Seattle")]
+          : [];
+      return { ok: true, status: 200, json: async () => ({ _embedded: { events } }) };
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    res = await call("/api/spotify/status", { cookie });
+    assert.equal((await res.json()).connected, false);
+
+    res = await call("/api/spotify/connect", { cookie });
+    assert.equal(res.status, 302);
+    assert.match(res.headers.get("Location"), /^https:\/\/accounts\.spotify\.com\/authorize\?/);
+    assert.match(res.headers.get("Location"), /scope=user-top-read\+user-read-email/);
+    const state = decodeURIComponent(res.headers.get("Set-Cookie").match(/stubs_spotify_state=([^;]+)/)[1]);
+
+    res = await call(`/api/spotify/callback?code=xyz&state=${state}`, { cookie: `${cookie}; stubs_spotify_state=${state}` });
+    assert.equal(res.status, 302);
+    assert.ok(!env.DB.spotify[0].access_token_enc.includes("access1"), "spotify token stored encrypted");
+
+    res = await call("/api/spotify/status", { cookie });
+    const status = await res.json();
+    assert.equal(status.connected, true);
+    assert.equal(status.displayName, "Hank Listener");
+    assert.deepEqual(status.topArtists, ["Spotify Band", "Glass Harbor"]);
+
+    tmCalls = 0;
+    res = await call("/api/recommendations", { cookie });
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.taste.concertArtists[0].name, "Glass Harbor");
+    assert.equal(payload.taste.concertArtists[0].count, 2);
+    assert.deepEqual(payload.taste.spotifyArtists, ["Spotify Band", "Glass Harbor"]);
+    const ids = payload.recommendations.map(r => r.externalId);
+    assert.deepEqual(ids, ["tm-spot", "tm-glass-sea", "tm-glass-away"]); // saved tm-saved excluded, dup merged
+    const sea = payload.recommendations.find(r => r.externalId === "tm-glass-sea");
+    assert.ok(sea.matchedSeeds.includes("Glass Harbor") && sea.matchedSeeds.includes("Spotify Band"));
+    assert.ok(sea.reasons.some(r => r.startsWith("In Seattle")));
+    assert.equal(tmCalls, 3); // one search per seed
+
+    // cached second load, refresh bypasses
+    res = await call("/api/recommendations", { cookie });
+    assert.equal(tmCalls, 3);
+    res = await call("/api/recommendations?refresh=1", { cookie });
+    assert.equal(tmCalls, 6);
+
+    res = await call("/api/spotify", { method: "DELETE", cookie });
+    assert.equal(res.status, 200);
+    res = await call("/api/spotify/status", { cookie });
+    assert.equal((await res.json()).connected, false);
+  } finally { globalThis.fetch = realFetch; }
+
+  // without a Ticketmaster key on the server, taste still comes back (no live shows)
+  const bare = { DB: new FakeDB() };
+  res = await worker.fetch(req("/api/auth/signup", { method: "POST", body: { email: "ivy@example.com", password: "password-123" } }), bare, ctx);
+  const bareCookie = res.headers.get("Set-Cookie").split(";")[0];
+  await worker.fetch(req("/api/concerts", { method: "POST", cookie: bareCookie, body: { date: "2024-02-02", bands: ["Solo Act"], venue: "Hall", city: "Denver" } }), bare, ctx);
+  res = await worker.fetch(req("/api/recommendations"), bare, { cookie: undefined });
+  assert.equal(res.status, 401);
+  res = await worker.fetch(req("/api/recommendations", { cookie: bareCookie }), bare, ctx);
+  const barePayload = await res.json();
+  assert.equal(barePayload.configured.ticketmaster, false);
+  assert.deepEqual(barePayload.recommendations, []);
+  assert.equal(barePayload.taste.concertArtists[0].name, "Solo Act");
 });
 
 test("api flow: signup, concerts, dedupe, import, feed, search proxy, delete", async () => {

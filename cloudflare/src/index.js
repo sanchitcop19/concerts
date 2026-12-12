@@ -21,6 +21,9 @@
 //   GET             /api/public/:slug              public profile, only if the user opted in
 //   GET             /api/search/ticketmaster|songkick|setlistfm?q=&from=&to=
 //                                                    live event search; keys stay server-side
+//   GET             /api/spotify/connect|callback  link Spotify (top artists feed recommendations)
+//   GET|DELETE      /api/spotify/status            connection state / disconnect
+//   GET             /api/recommendations?refresh=1 taste profile + scored upcoming shows (6h cache)
 //
 // Secrets (wrangler secret put): TICKETMASTER_API_KEY, SONGKICK_API_KEY,
 // SETLISTFM_API_KEY, RESEND_API_KEY + MAIL_FROM (optional, password-reset email).
@@ -255,6 +258,11 @@ const q = {
   calDel: "DELETE FROM calendar_connections WHERE user_id = ?",
   calUpdSync: "UPDATE calendar_connections SET last_synced_at = ?, last_status = ?, last_counts = ?, updated_at = ? WHERE id = ?",
   updateDisplayName: "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
+  spotGet: "SELECT * FROM spotify_tokens WHERE user_id = ?",
+  spotPut: "INSERT INTO spotify_tokens (user_id,spotify_user_id,display_name,access_token_enc,refresh_token_enc,expires_at,top_artists,top_genres,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET spotify_user_id = excluded.spotify_user_id, display_name = excluded.display_name, access_token_enc = excluded.access_token_enc, refresh_token_enc = excluded.refresh_token_enc, expires_at = excluded.expires_at, top_artists = excluded.top_artists, top_genres = excluded.top_genres, updated_at = excluded.updated_at",
+  spotDel: "DELETE FROM spotify_tokens WHERE user_id = ?",
+  recGet: "SELECT payload FROM recommendations_cache WHERE user_id = ? AND cache_key = ? AND expires_at > ?",
+  recPut: "INSERT INTO recommendations_cache (user_id,cache_key,payload,expires_at,created_at) VALUES (?,?,?,?,?) ON CONFLICT(user_id,cache_key) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at, created_at = excluded.created_at",
   concertById: "SELECT * FROM concerts WHERE id = ? AND user_id = ?",
   concertList: "SELECT * FROM concerts WHERE user_id = ? ORDER BY date DESC, created_at DESC",
   insertConcert: "INSERT INTO concerts (id,user_id,dedupe_key,source,external_id,date,bands,title,venue,city,state,country,place,url,start_time,doors_time,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -514,6 +522,208 @@ async function syncCalendarConnection(env, conn) {
   return counts;
 }
 
+// ---------- Spotify connect + recommendations ----------
+// Spotify's related-artists/recommendations endpoints are gone, so taste comes from
+// the user's top artists (Spotify profile) + their own concert history; those seed
+// live Ticketmaster searches near their usual cities, scored and deduped.
+const SPOTIFY_STATE_COOKIE = "stubs_spotify_state";
+const spotifyRedirectUri = request => `${new URL(request.url).origin}/api/spotify/callback`;
+const spotifyConfigured = env => !!(env.SPOTIFY_CLIENT_ID && env.SPOTIFY_CLIENT_SECRET);
+async function fetchSpotifyTop(accessToken) {
+  const r = await fetch("https://api.spotify.com/v1/me/top/artists?limit=20&time_range=medium_term", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }).catch(() => null);
+  if (!r?.ok) return null;
+  const j = await r.json().catch(() => ({}));
+  const items = j.items || [];
+  const genreCounts = new Map();
+  for (const a of items) for (const g of a.genres || []) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+  return {
+    artists: items.map(a => ({ id: a.id || "", name: a.name || "" })).filter(a => a.name),
+    genres: [...genreCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10).map(([g]) => g),
+  };
+}
+async function spotifyTokenRequest(env, form) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${btoa(`${env.SPOTIFY_CLIENT_ID}:${env.SPOTIFY_CLIENT_SECRET}`)}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams(form),
+  }).catch(() => null);
+  if (!r?.ok) return null;
+  return r.json().catch(() => null);
+}
+async function loadSpotify(env, userId) {
+  const row = await first(env.DB, q.spotGet, userId);
+  if (!row) return null;
+  const parse = (s, d) => { try { return JSON.parse(s || "") || d; } catch (e) { return d; } };
+  const stored = {
+    displayName: row.display_name || "", artists: parse(row.top_artists, []),
+    genres: parse(row.top_genres, []), connected: true,
+  };
+  if (row.expires_at > now() + 60_000 || !spotifyConfigured(env)) return stored;
+  const refresh = row.refresh_token_enc ? await decryptText(env, row.refresh_token_enc) : null;
+  if (!refresh) return stored;
+  const tokens = await spotifyTokenRequest(env, { grant_type: "refresh_token", refresh_token: refresh });
+  if (!tokens?.access_token) return stored;
+  const top = await fetchSpotifyTop(tokens.access_token);
+  const accessEnc = await encryptText(env, tokens.access_token);
+  if (!accessEnc) return stored;
+  const refreshEnc = tokens.refresh_token ? await encryptText(env, tokens.refresh_token) : row.refresh_token_enc;
+  await run(env.DB, q.spotPut, userId, row.spotify_user_id, row.display_name, accessEnc, refreshEnc,
+    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || stored.artists), JSON.stringify(top?.genres || stored.genres), now());
+  return top ? { displayName: stored.displayName, ...top, connected: true } : stored;
+}
+async function handleSpotifyStart(request, env) {
+  const { error } = await requireAuth(request, env);
+  if (error) return error;
+  if (!spotifyConfigured(env)) return err(request, env, 503, "Spotify connect isn’t configured on the server yet (SPOTIFY_CLIENT_ID/SECRET missing).");
+  const state = randomToken(24);
+  const p = new URLSearchParams({
+    client_id: env.SPOTIFY_CLIENT_ID, response_type: "code", redirect_uri: spotifyRedirectUri(request),
+    scope: "user-top-read user-read-email", state,
+  });
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `https://accounts.spotify.com/authorize?${p}`,
+      "Set-Cookie": `${SPOTIFY_STATE_COOKIE}=${encodeURIComponent(state)}; HttpOnly${secure}; SameSite=Lax; Path=/api/spotify/; Max-Age=600`,
+      ...corsHeaders(request, env),
+    },
+  });
+}
+async function handleSpotifyCallback(request, env) {
+  const { user, error } = await requireAuth(request, env);
+  if (error) return error;
+  if (!spotifyConfigured(env)) return err(request, env, 503, "Spotify connect isn’t configured on the server yet.");
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code") || "";
+  const state = url.searchParams.get("state") || "";
+  if (!code || !state || state !== cookieValue(request, SPOTIFY_STATE_COOKIE)) return err(request, env, 400, "Spotify sign-in expired or didn’t match — try connecting again.");
+  const tokens = await spotifyTokenRequest(env, {
+    grant_type: "authorization_code", code, redirect_uri: spotifyRedirectUri(request),
+  });
+  if (!tokens?.access_token) return err(request, env, 502, "Spotify token exchange failed.");
+  const meRes = await fetch("https://api.spotify.com/v1/me", { headers: { Authorization: `Bearer ${tokens.access_token}` } }).catch(() => null);
+  const me = meRes?.ok ? await meRes.json().catch(() => ({})) : {};
+  const top = await fetchSpotifyTop(tokens.access_token);
+  const accessEnc = await encryptText(env, tokens.access_token);
+  const refreshEnc = tokens.refresh_token ? await encryptText(env, tokens.refresh_token) : "";
+  if (!accessEnc) return err(request, env, 503, "Spotify connect needs FEED_ENCRYPTION_KEY configured on the server.");
+  await run(env.DB, q.spotPut, user.id, me.id || "", me.display_name || "", accessEnc, refreshEnc || "",
+    now() + (tokens.expires_in || 3600) * 1000, JSON.stringify(top?.artists || []), JSON.stringify(top?.genres || []), now());
+  const dest = `${(env.APP_BASE_URL || new URL(request.url).origin).replace(/\/$/, "")}/`;
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: dest,
+      "Set-Cookie": `${SPOTIFY_STATE_COOKIE}=; HttpOnly; Path=/api/spotify/; Max-Age=0`,
+      ...corsHeaders(request, env),
+    },
+  });
+}
+async function computeTaste(db, userId) {
+  const mine = await listUserConcerts(db, userId);
+  const artistCounts = new Map(), cityCounts = new Map();
+  for (const c of mine) {
+    if (c.status === "cancelled") continue;
+    for (const b of c.bands || []) artistCounts.set(b, (artistCounts.get(b) || 0) + 1);
+    const city = c.city || (c.place || "").split(",")[0].trim();
+    if (city) cityCounts.set(city, (cityCounts.get(city) || 0) + 1);
+  }
+  const byCountThenName = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
+  return {
+    concerts: mine,
+    topArtists: [...artistCounts.entries()].sort(byCountThenName).slice(0, 10).map(([name, count]) => ({ name, count })),
+    cities: [...cityCounts.entries()].sort(byCountThenName).slice(0, 5).map(([name]) => name),
+  };
+}
+async function handleRecommendations(request, env, user, url) {
+  const taste = await computeTaste(env.DB, user.id);
+  const spotify = await loadSpotify(env, user.id);
+  // Interleave Spotify and concert-history seeds so neither source alone fills the slate.
+  const seeds = [];
+  const seen = new Set();
+  const addSeed = (name, fromSpotify) => {
+    const k = normKey(name);
+    if (!k || seen.has(k) || seeds.length >= 8) return;
+    seen.add(k); seeds.push({ name, fromSpotify });
+  };
+  let si = 0, ci = 0;
+  const spotNames = spotify?.artists || [];
+  while (seeds.length < 8 && (si < spotNames.length || ci < taste.topArtists.length)) {
+    if (si < spotNames.length) addSeed(spotNames[si++].name, true);
+    if (ci < taste.topArtists.length) addSeed(taste.topArtists[ci++].name, false);
+  }
+  seeds.forEach((s, i) => { s.weight = 100 - i * 6; });
+  const tasteOut = {
+    concertArtists: taste.topArtists,
+    spotifyArtists: spotNames.map(a => a.name),
+    spotifyGenres: spotify?.genres || [],
+    cities: taste.cities,
+  };
+  const configured = { ticketmaster: !!env.TICKETMASTER_API_KEY, spotify: !!spotify };
+  const cacheKey = await sha256hex(JSON.stringify({ s: seeds.map(s => normKey(s.name)), c: taste.cities.map(normKey), sp: !!spotify }));
+  const refresh = url.searchParams.get("refresh") === "1";
+  if (!refresh) {
+    const hit = await first(env.DB, q.recGet, user.id, cacheKey, now());
+    if (hit?.payload) { try { return respond(request, env, JSON.parse(hit.payload)); } catch (e) { /* refetch below */ } }
+  }
+  if (!env.TICKETMASTER_API_KEY || !seeds.length) {
+    const payload = { taste: tasteOut, recommendations: [], configured };
+    await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify(payload), now() + 3600_000, now()).catch(() => {});
+    return respond(request, env, payload);
+  }
+  const cityKeys = new Set(taste.cities.map(normKey));
+  const savedTmIds = new Set(taste.concerts.filter(c => c.source === "ticketmaster" && c.externalId).map(c => c.externalId));
+  const savedKeys = new Set(taste.concerts.map(dedupeKey));
+  const isSaved = cand => savedTmIds.has(cand.externalId)
+    || savedKeys.has(dedupeKey(cand))
+    || taste.concerts.some(c => c.date === cand.date && normKey(c.venue) === normKey(cand.venue) && cand.venue
+      && (cand.bands || []).some(b => (c.bands || []).some(x => normKey(b) && normKey(b) === normKey(x))));
+  const byId = new Map();
+  const from = todayKey();
+  const to = new Date(Date.now() + 180 * 864e5).toISOString().slice(0, 10);
+  for (const seed of seeds) {
+    const p = new URLSearchParams({
+      apikey: env.TICKETMASTER_API_KEY, keyword: seed.name, size: "12", sort: "date,asc",
+      startDateTime: `${from}T00:00:00Z`, endDateTime: `${to}T23:59:59Z`,
+    });
+    const upstream = await fetch(`https://app.ticketmaster.com/discovery/v2/events.json?${p}`).catch(() => null);
+    if (!upstream?.ok) continue;
+    const j = await upstream.json().catch(() => ({}));
+    for (const ev of j._embedded?.events || []) {
+      const cand = mapTicketmasterEvent(ev);
+      if (!cand || cand.status === "cancelled" || isSaved(cand)) continue;
+      const daysUntil = Math.max(0, Math.round((Date.parse(cand.date) - Date.parse(from)) / 864e5));
+      let score = seed.weight + Math.max(0, 20 - Math.floor(daysUntil / 9));
+      const reasons = [`Because you like ${seed.name}`];
+      if (seed.fromSpotify) reasons.push("Top Spotify artist");
+      if (cityKeys.has(normKey(cand.city))) { score += 40; reasons.push(`In ${cand.city}`); }
+      if (ev.classifications?.[0]?.segment?.name === "Music") score += 5;
+      const key = cand.externalId || cand.url || dedupeKey(cand);
+      const prev = byId.get(key);
+      if (!prev) {
+        byId.set(key, { ...cand, score, reasons, matchedSeeds: [seed.name] });
+      } else {
+        prev.matchedSeeds = [...new Set([...(prev.matchedSeeds || []), seed.name])];
+        for (const r of reasons) if (!prev.reasons.includes(r)) prev.reasons.push(r);
+        if (score > prev.score) prev.score = score;
+      }
+    }
+  }
+  const recommendations = [...byId.values()]
+    .sort((a, b) => b.score - a.score || a.date.localeCompare(b.date))
+    .slice(0, 24)
+    .map(({ matchedSeeds, ...c }) => ({ ...c, matchedSeeds: [...new Set(matchedSeeds)] }));
+  const payload = { taste: tasteOut, recommendations, configured };
+  await run(env.DB, q.recPut, user.id, cacheKey, JSON.stringify(payload), now() + 6 * 3600_000, now()).catch(() => {});
+  return respond(request, env, payload);
+}
+
 // ---------- route handlers ----------
 const generateEmailCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
 const emailCodeHash = (email, code) => sha256hex(`${email}:${code}`);
@@ -544,6 +754,7 @@ const authProviders = env => ({
   google: !!env.GOOGLE_CLIENT_ID,
   emailCode: !!(env.RESEND_API_KEY && env.MAIL_FROM),
   calendar: !!env.FEED_ENCRYPTION_KEY,
+  spotify: !!env.SPOTIFY_CLIENT_ID,
 });
 // ---------- Google one-click sign-in (OAuth2 authorization-code flow) ----------
 const OAUTH_COOKIE = "stubs_oauth_state";
@@ -852,6 +1063,8 @@ export default {
       if (method === "GET" && path === "/api/auth/providers") return respond(request, env, authProviders(env));
       if (method === "GET" && path === "/api/auth/google/start") return handleGoogleStart(request, env);
       if (method === "GET" && path === "/api/auth/google/callback") return handleGoogleCallback(request, env);
+      if (method === "GET" && path === "/api/spotify/connect") return handleSpotifyStart(request, env);
+      if (method === "GET" && path === "/api/spotify/callback") return handleSpotifyCallback(request, env);
       if (method === "POST" && path === "/api/auth/logout") {
         const token = cookieToken(request);
         if (token) await run(env.DB, q.deleteSession, await sha256hex(token));
@@ -888,6 +1101,14 @@ export default {
         await run(env.DB, q.updateProfile, displayName, isPublic, slug || null, now(), user.id);
         return respond(request, env, { user: publicUser(await first(env.DB, q.userById, user.id)) });
       }
+      if (path === "/api/recommendations" && method === "GET") return handleRecommendations(request, env, user, url);
+      if (path === "/api/spotify/status" && method === "GET") {
+        const row = await first(env.DB, q.spotGet, user.id);
+        let artists = [];
+        try { artists = (JSON.parse(row?.top_artists || "[]") || []).map(a => a.name).filter(Boolean); } catch (e) { artists = []; }
+        return respond(request, env, { configured: spotifyConfigured(env), connected: !!row, displayName: row?.display_name || "", topArtists: artists });
+      }
+      if (path === "/api/spotify" && method === "DELETE") { await run(env.DB, q.spotDel, user.id); return respond(request, env, { ok: true }); }
       if (path === "/api/calendar" && method === "GET") return handleCalendarStatus(request, env, user);
       if (path === "/api/calendar" && method === "PUT") return handleCalendarPut(request, env, user);
       if (path === "/api/calendar" && method === "DELETE") { await run(env.DB, q.calDel, user.id); return respond(request, env, { ok: true }); }

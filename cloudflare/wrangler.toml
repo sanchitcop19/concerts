@@ -34,4 +34,5 @@ enabled = true
 #   TICKETMASTER_API_KEY, SONGKICK_API_KEY, SETLISTFM_API_KEY  (search proxy)
 #   RESEND_API_KEY, MAIL_FROM                                  (sign-in codes + reset email, optional)
 #   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET                     (one-click Google sign-in, optional)
+#   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET                   (connect Spotify for recommendations, optional)
 #   FEED_ENCRYPTION_KEY  (base64 32-byte key: openssl rand -base64 32; calendar links)

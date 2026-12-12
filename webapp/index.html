@@ -100,6 +100,19 @@
     </div>
     <div id="stats"></div>
 
+    <div class="card">
+      <h2 style="margin-top:0">Recommended for you</h2>
+      <p class="sub" id="recTaste">Upcoming shows from artists you see a lot — and your Spotify top artists if you connect it — near your usual cities.</p>
+      <div class="row">
+        <span id="spotStatus" class="sub"></span>
+        <button id="spotConnect" type="button">Connect Spotify</button>
+        <button id="spotDisconnect" type="button" class="hidden">Disconnect Spotify</button>
+      </div>
+      <div id="recList" style="margin-top:10px"></div>
+      <p class="msg" id="recMsg"></p>
+      <button id="recRefresh" type="button">Refresh recommendations</button>
+    </div>
+
     <div class="row" style="margin-top:16px">
       <input id="q" class="grow" type="search" placeholder="Search your concerts" aria-label="Search your concerts">
       <select id="yearSel" style="width:auto" aria-label="Year"><option value="">All years</option></select>
@@ -295,6 +308,8 @@ async function enterApp() {
   updateFeedUi(r.data.feedPath);
   await loadConcerts();
   await loadCalendar();
+  loadSpotifyStatus();
+  loadRecommendations(false);
 }
 function updateFeedUi(feedPath) { $("feedUrl").textContent = feedPath ? `${API()}${feedPath}` : "—"; }
 async function loadConcerts() {
@@ -490,6 +505,74 @@ $("impFile").addEventListener("change", async e => {
   }
   e.target.value = "";
 });
+
+// ---------- recommended shows (your history + optional Spotify taste, matched live) ----------
+let RECS = [];
+async function loadSpotifyStatus() {
+  const r = await api("/api/spotify/status");
+  if (!r.ok) return;
+  const s = r.data;
+  if (!s.configured) {
+    $("spotConnect").disabled = true;
+    $("spotStatus").textContent = "Spotify connect activates once the owner adds a Spotify app client (see cloudflare/README.md). Recommendations from your concert history still work.";
+    return;
+  }
+  $("spotConnect").classList.toggle("hidden", s.connected);
+  $("spotDisconnect").classList.toggle("hidden", !s.connected);
+  $("spotStatus").textContent = s.connected
+    ? `Spotify connected${s.displayName ? ` as ${s.displayName}` : ""}${s.topArtists.length ? ` — top: ${s.topArtists.slice(0, 5).join(", ")}` : ""}.`
+    : "Optional: connect Spotify so your listening improves picks.";
+}
+$("spotConnect").onclick = () => { location.href = `${API()}/api/spotify/connect`; };
+$("spotDisconnect").onclick = async () => {
+  await api("/api/spotify", { method: "DELETE" });
+  await loadSpotifyStatus();
+  loadRecommendations(true);
+};
+async function loadRecommendations(refresh) {
+  const btn = $("recRefresh");
+  btn.disabled = true;
+  $("recMsg").textContent = refresh ? "Refreshing…" : "";
+  $("recMsg").className = "msg";
+  const r = await api(`/api/recommendations${refresh ? "?refresh=1" : ""}`);
+  btn.disabled = false;
+  if (!r.ok) { $("recMsg").textContent = r.data.error || "Recommendations failed."; return; }
+  RECS = r.data.recommendations || [];
+  const t = r.data.taste || {};
+  const parts = [];
+  if (t.concertArtists?.length) parts.push(`From your concerts: ${t.concertArtists.slice(0, 5).map(a => `${a.name} ×${a.count}`).join(", ")}`);
+  if (t.spotifyArtists?.length) parts.push(`Spotify: ${t.spotifyArtists.slice(0, 5).join(", ")}`);
+  if (t.cities?.length) parts.push(`Usual cities: ${t.cities.join(", ")}`);
+  if (parts.length) $("recTaste").textContent = parts.join(" · ");
+  if (!r.data.configured?.ticketmaster) {
+    $("recMsg").textContent = "Live show matching needs Ticketmaster set up on the server (TICKETMASTER_API_KEY) — your taste profile above is ready to go.";
+    $("recList").innerHTML = "";
+    return;
+  }
+  $("recList").innerHTML = RECS.map((c, i) => {
+    const d = new Date(c.date + "T12:00");
+    const times = [c.doorsTime ? `Doors ${clock(c.doorsTime)}` : "", c.startTime ? `Show ${clock(c.startTime)}` : ""].filter(Boolean).join(" · ");
+    return `<div class="concert">
+      <div class="d"><b>${d.getDate()}</b><span>${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}</span></div>
+      <div class="main">
+        <div class="t">${esc((c.bands || []).join(" / ") || c.title || "Concert")}</div>
+        ${c.title && !(c.bands || []).includes(c.title) ? `<div class="w">${esc(c.title)}</div>` : ""}
+        <div class="w">${esc([c.venue, c.place, times].filter(Boolean).join(" · "))}</div>
+        <div>${(c.reasons || []).slice(0, 3).map(x => `<span class="badge">${esc(x)}</span>`).join(" ")}</div>
+      </div>
+      ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">↗</a>` : ""}
+      <button type="button" data-addrec="${i}">Add</button>
+    </div>`;
+  }).join("") || `<p class="sub">No upcoming matches right now — check back later, or add more concerts so we learn your taste.</p>`;
+  $("recList").querySelectorAll("[data-addrec]").forEach(b => b.onclick = async () => {
+    const c = RECS[+b.dataset.addrec];
+    const { score, reasons, matchedSeeds, ...candidate } = c;
+    const res = await api("/api/concerts", { method: "POST", body: candidate });
+    if (res.ok) { b.textContent = res.data.created ? "Added ✓" : "Already added"; b.disabled = true; await loadConcerts(); }
+    else { $("recMsg").textContent = res.data.error || "Couldn’t add that one."; }
+  });
+}
+$("recRefresh").onclick = () => loadRecommendations(true);
 
 // ---------- connected calendar (paste a secret iCal link; syncs hourly + on demand) ----------
 async function loadCalendar() {
